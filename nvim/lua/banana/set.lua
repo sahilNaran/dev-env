@@ -33,3 +33,27 @@ vim.opt.splitright = true
 vim.opt.splitbelow = true
 
 vim.cmd([[highlight WinSeparator guifg=NONE guibg=NONE ctermfg=NONE ctermbg=NONE]])
+
+-- Rust convention is 4 spaces, so let rust-analyzer and rustfmt keep their own width.
+vim.api.nvim_create_autocmd("FileType", {
+  group = vim.api.nvim_create_augroup("banana_indent", { clear = true }),
+  pattern = { "rust" },
+  callback = function()
+    vim.opt_local.tabstop = 4
+    vim.opt_local.softtabstop = 4
+    vim.opt_local.shiftwidth = 4
+  end,
+})
+
+-- Prose reads better wrapped; linebreak and breakindent above keep it tidy.
+vim.api.nvim_create_autocmd("FileType", {
+  group = vim.api.nvim_create_augroup("banana_prose", { clear = true }),
+  pattern = { "markdown", "text", "gitcommit" },
+  callback = function()
+    vim.opt_local.wrap = true
+  end,
+})
+
+-- Providers for languages that are not installed; skipping them trims startup.
+vim.g.loaded_perl_provider = 0
+vim.g.loaded_ruby_provider = 0

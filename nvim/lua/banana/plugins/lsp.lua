@@ -14,6 +14,8 @@ return {
     require("mason").setup()
     require("mason-lspconfig").setup({
       ensure_installed = { "lua_ls", "ts_ls", "pyright", "clangd" },
+      -- rustaceanvim drives rust-analyzer itself; enabling it here too double-attaches.
+      automatic_enable = { exclude = { "rust_analyzer" } },
     })
 
     local servers = { "lua_ls", "ts_ls", "clangd" }

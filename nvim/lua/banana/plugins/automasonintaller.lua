@@ -12,6 +12,7 @@ return {
 				"prettier",
 				"clang-format",
 				"ruff",
+				"rust-analyzer",
 			},
 			auto_update = false,
 			run_on_start = true,
