@@ -10,33 +10,24 @@ return {
     local cmp = require("cmp")
     local cmp_lsp = require("cmp_nvim_lsp")
     local capabilities = cmp_lsp.default_capabilities()
+    local langs = require("banana.langs")
 
-    require("mason").setup()
-    require("mason-lspconfig").setup({
-      ensure_installed = { "lua_ls", "ts_ls", "pyright", "clangd" },
-      -- rustaceanvim drives rust-analyzer itself; enabling it here too double-attaches.
-      automatic_enable = { exclude = { "rust_analyzer" } },
-    })
-
-    local servers = { "lua_ls", "ts_ls", "clangd" }
-    for _, server in ipairs(servers) do
-      vim.lsp.config(server, { capabilities = capabilities })
+    -- Servers and their overrides come from lua/banana/langs/*.lua.
+    for name, overrides in pairs(langs.servers) do
+      vim.lsp.config(name, vim.tbl_extend("force", { capabilities = capabilities }, overrides))
     end
 
-    -- Configure pyright with virtual environment support
-    vim.lsp.config("pyright", {
-      capabilities = capabilities,
-      before_init = function(_, config)
-        local venv_path = vim.fn.getcwd() .. "/.venv/bin/python"
-        if vim.fn.filereadable(venv_path) == 1 then
-          config.settings = vim.tbl_deep_extend("force", config.settings or {}, {
-            python = {
-              pythonPath = venv_path,
-            },
-          })
-        end
-      end,
+    local _, system_servers = langs.lsp_servers()
+
+    require("mason").setup()
+    -- automasonintaller.lua installs the servers; mason-lspconfig enables them.
+    require("mason-lspconfig").setup({
+      automatic_enable = #langs.lsp_exclude > 0 and { exclude = langs.lsp_exclude } or true,
     })
+    -- mason-lspconfig only enables what Mason installed, so enable the rest here.
+    if #system_servers > 0 then
+      vim.lsp.enable(system_servers)
+    end
 
     vim.api.nvim_create_autocmd("LspAttach", {
       callback = function(ev)

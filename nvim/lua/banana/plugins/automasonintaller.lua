@@ -1,19 +1,12 @@
 return {
 	"WhoIsSethDaniel/mason-tool-installer.nvim",
-	dependencies = { "williamboman/mason.nvim" },
+	-- nvim-lspconfig loads first so server commands are known when deciding
+	-- which servers to take from PATH instead of Mason.
+	dependencies = { "williamboman/mason.nvim", "neovim/nvim-lspconfig" },
 	config = function()
 		require("mason-tool-installer").setup({
-			ensure_installed = {
-				"eslint_d",
-				"luacheck",
-				"pylint",
-				"golangci-lint",
-				"stylua",
-				"prettier",
-				"clang-format",
-				"ruff",
-				"rust-analyzer",
-			},
+			-- Tools, language servers, and debug adapters from lua/banana/langs/*.lua.
+			ensure_installed = require("banana.langs").mason_packages(),
 			auto_update = false,
 			run_on_start = true,
 		})

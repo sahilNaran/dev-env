@@ -10,9 +10,10 @@ return {
   config = function()
     local dap = require("dap")
     local dapui = require("dapui")
+    local langs = require("banana.langs")
 
+    -- automasonintaller.lua installs the adapters listed by the language modules.
     require("mason-nvim-dap").setup({
-      ensure_installed = { "codelldb" },
       automatic_installation = true,
       handlers = {},
     })
@@ -26,35 +27,11 @@ return {
     dap.listeners.before.event_terminated.dapui_config = function() dapui.close() end
     dap.listeners.before.event_exited.dapui_config = function() dapui.close() end
 
-    -- codelldb adapter (installed via mason)
-    local mason_path = vim.fn.stdpath("data") .. "/mason"
-    local codelldb_path = mason_path .. "/packages/codelldb/extension/adapter/codelldb"
-    dap.adapters.codelldb = {
-      type = "server",
-      port = "${port}",
-      executable = {
-        command = codelldb_path,
-        args = { "--port", "${port}" },
-      },
-    }
-
-    dap.configurations.cpp = {
-      {
-        name = "Launch (codelldb)",
-        type = "codelldb",
-        request = "launch",
-        program = function()
-          return vim.fn.input("Path to executable: ", vim.fn.getcwd() .. "/", "file")
-        end,
-        cwd = "${workspaceFolder}",
-        stopOnEntry = false,
-        args = function()
-          local input = vim.fn.input("Args: ")
-          return vim.split(input, " ", { trimempty = true })
-        end,
-      },
-    }
-    dap.configurations.c = dap.configurations.cpp
+    -- Adapters and launch configurations from lua/banana/langs/*.lua. They run
+    -- after mason-nvim-dap.setup() so they override its defaults.
+    for _, setup in ipairs(langs.dap_setups) do
+      setup(dap)
+    end
 
     local sign = vim.fn.sign_define
     sign("DapBreakpoint", { text = "●", texthl = "DiagnosticError", linehl = "", numhl = "" })
