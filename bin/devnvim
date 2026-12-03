@@ -1,0 +1,1473 @@
+#!/usr/bin/env bash
+# devnvim: open a project in its dev container with your Neovim config,
+# scaffolded for the languages that container is for.
+#
+# Runs on macOS (bash 3.2 or later) and Linux, including WSL 2. Needs docker,
+# jq, the devcontainer CLI, and Neovim 0.12 or later on the host.
+
+set -euo pipefail
+
+PROG=devnvim
+VERSION=0.2.0
+
+# Paths inside the container.
+CONFIG_TARGET=/opt/devnvim/config # XDG_CONFIG_HOME; the staged config is mounted at .../nvim
+DATA_TARGET=/opt/devnvim/data     # named volume: Neovim, Node, plugins, Mason, parsers
+NVIM_BIN=$DATA_TARGET/bin/nvim
+NODE_BIN_DIR=$DATA_TARGET/node/current/bin
+SERVER_SOCK=$DATA_TARGET/run/nvim.sock
+CONTAINER_BRIDGE=$CONFIG_TARGET/nvim/lua/banana/devnvim/bridge.lua
+CONTAINER_PROBE=$CONFIG_TARGET/nvim/lua/banana/devnvim/probe.lua
+
+# Used when the host has no suitable tree-sitter CLI to copy the version from.
+TREE_SITTER_DEFAULT=v0.26.13
+# Node major version downloaded for Mason's npm packages when needed.
+NODE_MAJOR=24
+
+usage() {
+  cat <<'EOF'
+Usage: devnvim [options] [command] [path] [-- nvim args]
+
+Opens the dev container for the project at path (default: the current
+directory, searching upwards for .devcontainer/devcontainer.json or
+.devcontainer.json) with your Neovim config, trimmed to the languages the
+container is for.
+
+Commands:
+  open      Start everything and attach this terminal to Neovim in the
+            container (the default). With --tty, run Neovim through
+            `devcontainer exec` instead of attaching over a socket.
+  attach    Re-attach to the running container Neovim after :detach.
+  prepare   Start the container, Neovim server, and socket bridge, and check
+            the bridge works, without attaching. Prints JSON with --json.
+            Used by :DevOpen.
+  detect    Show the detected languages and why.
+  up        Build and start the container only.
+  serve     Start the container and the Neovim server only.
+  bridge    Also start the host socket bridge, without checking it.
+  shell     Open a login shell in the container.
+  status    Show container, server, and bridge state.
+  down      Stop the bridge and the container. The data volume is kept.
+  rebuild   Recreate the container (add --no-cache to rebuild the image and
+            download Neovim, Node, and tree-sitter again).
+  nuke      Remove the container, the data volume, and cached state.
+
+Options:
+  --langs a,b     Use these language modules instead of detecting them.
+  --tty           With open: use a terminal session instead of a socket.
+  --no-cache      With rebuild: start from scratch.
+  --json          Print machine-readable output where supported.
+  --host-server a With prepare: the host Neovim that :DevBack and :qa should
+                  return to (empty for none). Used by :DevOpen.
+  -v, --verbose   Print debug output.
+  -h, --help      Show this help.
+
+Detection looks at, in order: --langs, customizations.devnvim.languages in
+devcontainer.json, then the image or Dockerfile FROM lines, features, and VS
+Code extensions (including those recorded in an already pulled image), and
+finally files such as Cargo.toml or package.json.
+
+Environment:
+  DEVNVIM_NVIM_VERSION         Neovim release for the container (default: the host's).
+  DEVNVIM_TREE_SITTER_VERSION  tree-sitter CLI release (default: the host's).
+  DEVNVIM_NO_FEATURES=1        Don't add dev container features; the image must
+                               provide git, curl, tar, unzip, and a C compiler.
+  DEVNVIM_READY_TIMEOUT        Seconds to wait for Neovim to start (default: 900).
+  DEVNVIM_BUSY_TIMEOUT         Seconds to wait for an already running Neovim that
+                               isn't answering (default: 30).
+  DEVNVIM_CACHE                Host state directory (default: ~/.cache/devnvim).
+EOF
+}
+
+VERBOSE=0
+JSON=0
+TTY=0
+NO_CACHE=0
+CMD=""
+TARGET=""
+LANGS_OVERRIDE=""
+HOST_SERVER=""
+HOST_SERVER_SET=0
+NVIM_ARGS=()
+
+log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+debug() { if [ "$VERBOSE" = 1 ]; then log "$*"; fi; }
+die() { log "error: $*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Follows symlinks so the repo is found when devnvim is linked into ~/.local/bin.
+script_dir() {
+  local path=$0 dir link
+  while [ -L "$path" ]; do
+    dir=$(cd "$(dirname "$path")" && pwd -P)
+    link=$(readlink "$path")
+    case $link in
+      /*) path=$link ;;
+      *) path=$dir/$link ;;
+    esac
+  done
+  cd "$(dirname "$path")" && pwd -P
+}
+
+REPO=${DEVNVIM_REPO:-$(cd "$(script_dir)/.." && pwd -P)}
+NVIM_SRC=$REPO/nvim
+LANGS_SRC=$NVIM_SRC/lua/banana/langs
+BRIDGE_SRC=$NVIM_SRC/lua/banana/devnvim/bridge.lua
+PROBE_SRC=$NVIM_SRC/lua/banana/devnvim/probe.lua
+
+# Runs a command, killing it after the given number of seconds. macOS has no
+# timeout(1), so this is done by hand. Only used for short-lived Neovim RPC
+# clients, which hold no state, so they get SIGKILL: a client blocked on a busy
+# server takes seconds to act on SIGTERM. Returns 124 on timeout.
+with_timeout() {
+  local deadline=$((SECONDS + $1)) pid
+  shift
+  "$@" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 0.1
+  done
+  wait "$pid"
+}
+
+is_command() {
+  case $1 in
+    open | attach | prepare | detect | up | serve | bridge | shell | status | down | rebuild | nuke | help) return 0 ;;
+  esac
+  return 1
+}
+
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --langs)
+        [ $# -ge 2 ] || die "--langs needs a value"
+        LANGS_OVERRIDE=$2
+        shift 2
+        ;;
+      --langs=*)
+        LANGS_OVERRIDE=${1#*=}
+        shift
+        ;;
+      --host-server)
+        [ $# -ge 2 ] || die "--host-server needs a value"
+        HOST_SERVER=$2
+        HOST_SERVER_SET=1
+        shift 2
+        ;;
+      --json) JSON=1; shift ;;
+      --tty) TTY=1; shift ;;
+      --no-cache) NO_CACHE=1; shift ;;
+      -v | --verbose) VERBOSE=1; shift ;;
+      -h | --help) usage; exit 0 ;;
+      --version) echo "$PROG $VERSION"; exit 0 ;;
+      --)
+        shift
+        NVIM_ARGS=("$@")
+        break
+        ;;
+      -*) die "unknown option $1 (see $PROG --help)" ;;
+      *)
+        if [ -z "$CMD" ] && [ -z "$TARGET" ] && is_command "$1"; then
+          CMD=$1
+        elif [ -z "$TARGET" ]; then
+          TARGET=$1
+        else
+          die "unexpected argument $1 (see $PROG --help)"
+        fi
+        shift
+        ;;
+    esac
+  done
+  CMD=${CMD:-open}
+}
+
+# ----------------------------------------------------------------------------
+# Cleanup and locking
+
+LOCK_DIR=""
+BUILDER=""
+
+cleanup() {
+  if [ -n "$BUILDER" ]; then
+    docker rm -f "$BUILDER" >/dev/null 2>&1 || true
+    BUILDER=""
+  fi
+  unlock_project
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# One devnvim run at a time per project, so parallel runs can't create two
+# containers, two servers, or two bridges. mkdir is atomic everywhere, unlike
+# flock(1), which macOS lacks.
+lock_project() {
+  local lock=$STAGE/lock start=$SECONDS told=0 owner
+  while ! mkdir "$lock" 2>/dev/null; do
+    if [ ! -d "$STAGE" ]; then
+      # Another run removed the state directory (nuke); make it again.
+      (umask 077 && mkdir -p "$STAGE")
+      continue
+    fi
+    owner=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf "$lock"
+    elif [ -z "$owner" ] && [ $((SECONDS - start)) -ge 5 ]; then
+      # A lock with no pid after five seconds belongs to a run that died
+      # between mkdir and writing its pid.
+      rm -rf "$lock"
+    else
+      if [ "$told" = 0 ] && [ $((SECONDS - start)) -ge 3 ]; then
+        log "waiting for another $PROG run for this project${owner:+ (pid $owner)}"
+        told=1
+      fi
+      [ $((SECONDS - start)) -lt 1800 ] || die "gave up waiting for $lock"
+      sleep 0.2
+    fi
+  done
+  # Only a run that holds the lock may remove it.
+  LOCK_DIR=$lock
+  printf '%s' "$$" >"$LOCK_DIR/pid"
+}
+
+unlock_project() {
+  if [ -n "$LOCK_DIR" ]; then
+    rm -rf "$LOCK_DIR"
+    LOCK_DIR=""
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Preflight
+
+DC=""
+find_devcontainer() {
+  if [ -n "${DEVCONTAINER:-}" ]; then
+    DC=$DEVCONTAINER
+  elif have devcontainer; then
+    DC=$(command -v devcontainer)
+  elif [ -x "$HOME/.devcontainers/bin/devcontainer" ]; then
+    DC=$HOME/.devcontainers/bin/devcontainer
+  else
+    die "the devcontainer CLI isn't installed. Install it with:
+  curl -fsSL https://raw.githubusercontent.com/devcontainers/cli/main/scripts/install.sh | sh
+or, with Node 20 or later: npm install -g @devcontainers/cli"
+  fi
+}
+
+require_docker() {
+  local err
+  have docker || die "docker isn't on PATH (install Docker Desktop, or Docker Engine on Linux)"
+  if ! err=$(docker info 2>&1 >/dev/null); then
+    case $(uname -s):$err in
+      Darwin:*) die "Docker isn't running. Start Docker Desktop and try again." ;;
+      *[Pp]ermission\ denied*) die "no permission to use Docker. Add yourself to the docker group (sudo usermod -aG docker \$USER), then log in again." ;;
+      *) die "can't reach the Docker daemon. Start Docker (on WSL, enable Docker Desktop's WSL integration for this distro)." ;;
+    esac
+  fi
+}
+
+require_tools() {
+  have jq || die "jq is required (macOS: brew install jq; Debian/Ubuntu: sudo apt install jq)"
+  have nvim || die "nvim isn't on PATH"
+}
+
+HOST_NVIM_VERSION=""
+NVIM_TAG=""
+TREE_SITTER_TAG=""
+resolve_versions() {
+  local v major rest minor ts
+  # A broken nvim or tree-sitter on PATH must reach the messages below rather
+  # than stop the script silently.
+  v=$(nvim --version 2>/dev/null | sed -n '1s/^NVIM v\{0,1\}//p' || true)
+  HOST_NVIM_VERSION=$v
+  major=${v%%.*}
+  rest=${v#*.}
+  minor=${rest%%.*}
+  case $major$minor in
+    *[!0-9]* | "") die "couldn't read the Neovim version from 'nvim --version'" ;;
+  esac
+  if [ "$major" -eq 0 ] && [ "$minor" -lt 12 ]; then
+    die "Neovim 0.12 or later is required on the host for :connect (found $v)"
+  fi
+  if [ -n "${DEVNVIM_NVIM_VERSION:-}" ]; then
+    NVIM_TAG=$DEVNVIM_NVIM_VERSION
+  else
+    case $v in
+      *-dev* | *+*) NVIM_TAG=nightly ;;
+      *) NVIM_TAG=$v ;;
+    esac
+  fi
+  case $NVIM_TAG in [0-9]*) NVIM_TAG=v$NVIM_TAG ;; esac
+
+  if [ -n "${DEVNVIM_TREE_SITTER_VERSION:-}" ]; then
+    TREE_SITTER_TAG=$DEVNVIM_TREE_SITTER_VERSION
+  else
+    ts=""
+    if have tree-sitter; then
+      ts=$(tree-sitter --version 2>/dev/null | awk '{print $2}' || true)
+    fi
+    case $ts in
+      0.2[6-9].* | 0.[3-9][0-9].* | [1-9]*.*) TREE_SITTER_TAG=v$ts ;;
+      *) TREE_SITTER_TAG=$TREE_SITTER_DEFAULT ;;
+    esac
+  fi
+  case $TREE_SITTER_TAG in v*) ;; *) TREE_SITTER_TAG=v$TREE_SITTER_TAG ;; esac
+}
+
+# ----------------------------------------------------------------------------
+# Workspace and state
+
+WS=""
+CFG=""
+CFG_DIR=""
+ID=""
+CACHE_ROOT=""
+STAGE=""
+VOL=""
+UI_SOCK=""
+
+project_id() {
+  local sum
+  if have shasum; then
+    sum=$(printf '%s' "$1" | shasum -a 256)
+  elif have sha256sum; then
+    sum=$(printf '%s' "$1" | sha256sum)
+  else
+    sum=$(printf '%s' "$1" | cksum)
+  fi
+  printf '%s' "${sum%% *}" | cut -c1-12
+}
+
+find_workspace() {
+  local start=${TARGET:-$PWD} dir sock_dir
+  [ -d "$start" ] || start=$(dirname "$start")
+  dir=$(cd "$start" 2>/dev/null && pwd -P) || die "no such directory: $start"
+  while :; do
+    if [ -f "$dir/.devcontainer/devcontainer.json" ]; then
+      CFG=$dir/.devcontainer/devcontainer.json
+      break
+    fi
+    if [ -f "$dir/.devcontainer.json" ]; then
+      CFG=$dir/.devcontainer.json
+      break
+    fi
+    [ "$dir" != / ] || die "no .devcontainer/devcontainer.json or .devcontainer.json in $start or any parent directory"
+    dir=$(dirname "$dir")
+  done
+  WS=$dir
+  CFG_DIR=$(dirname "$CFG")
+  ID=$(project_id "$WS")
+  CACHE_ROOT=${DEVNVIM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/devnvim}
+  STAGE=$CACHE_ROOT/$ID
+  VOL=devnvim-$ID-data
+
+  # The bridge socket goes in the per-user runtime directory where there is one
+  # (Linux and WSL), otherwise next to the rest of the state. Socket paths are
+  # limited to about 104 bytes, so very long paths fall back to the per-user
+  # temporary directory.
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
+    UI_SOCK=$XDG_RUNTIME_DIR/devnvim/$ID.sock
+  else
+    UI_SOCK=$STAGE/ui.sock
+  fi
+  if [ ${#UI_SOCK} -gt 100 ]; then
+    sock_dir=${TMPDIR:-/tmp}
+    UI_SOCK=${sock_dir%/}/devnvim-$(id -u)/$ID.sock
+  fi
+  (umask 077 && mkdir -p "$CACHE_ROOT" "$STAGE" "$(dirname "$UI_SOCK")")
+  # Anyone who can replace the socket can talk to :DevOpen, so the directory
+  # must be ours alone.
+  sock_dir=$(dirname "$UI_SOCK")
+  if [ -L "$sock_dir" ] || [ ! -O "$sock_dir" ]; then
+    die "refusing to use $sock_dir for the bridge socket: it isn't a directory you own"
+  fi
+  chmod 700 "$sock_dir"
+  debug "workspace $WS, config $CFG, state $STAGE"
+}
+
+# ----------------------------------------------------------------------------
+# Language detection
+
+# One rule per line: language, kind, pattern. Kinds:
+#   image    extended regex matched against the image and Dockerfile FROM lines
+#   feature  extended regex matched against feature ids
+#   ext      exact VS Code extension id (case-insensitive)
+#   marker   file or directory in the workspace, used only when nothing else matched
+# The language "all" selects every module. Adding a language means adding
+# lua/banana/langs/<name>.lua and a few lines here.
+lang_rules() {
+  cat <<'EOF'
+all     image    devcontainers/universal
+cpp     image    devcontainers/cpp
+cpp     image    (^|/)gcc(:|@|$)
+cpp     image    (^|/)silkeh/clang(:|@|$)
+cpp     ext      ms-vscode.cpptools
+cpp     ext      ms-vscode.cpptools-extension-pack
+cpp     ext      llvm-vs-code-extensions.vscode-clangd
+cpp     marker   CMakeLists.txt
+cpp     marker   compile_commands.json
+cpp     marker   meson.build
+python  image    devcontainers/python
+python  image    devcontainers/anaconda
+python  image    (^|/)python(:|@|$)
+python  feature  /features/python(:|@|$)
+python  feature  /features/anaconda(:|@|$)
+python  ext      ms-python.python
+python  ext      ms-python.vscode-pylance
+python  marker   pyproject.toml
+python  marker   requirements.txt
+python  marker   setup.py
+ts      image    devcontainers/(typescript|javascript)-node
+ts      image    (^|/)node(:|@|$)
+ts      feature  /features/node(:|@|$)
+ts      ext      dbaeumer.vscode-eslint
+ts      marker   tsconfig.json
+ts      marker   package.json
+rust    image    devcontainers/rust
+rust    image    (^|/)rust(:|@|$)
+rust    feature  /features/rust(:|@|$)
+rust    ext      rust-lang.rust-analyzer
+rust    marker   Cargo.toml
+EOF
+}
+
+available_langs() {
+  local f n
+  for f in "$LANGS_SRC"/*.lua; do
+    [ -e "$f" ] || continue
+    n=$(basename "$f" .lua)
+    case $n in init | base) ;; *) printf '%s\n' "$n" ;; esac
+  done
+}
+
+# Prints the image of every FROM line, skipping flags such as --platform.
+from_images() {
+  awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }' "$1"
+}
+
+# Prints the image the built stage starts from, following stage aliases
+# (FROM base AS dev) and honouring build.target.
+built_image() {
+  awk -v target="$2" '
+    toupper($1) == "FROM" {
+      img = ""; name = ""
+      for (i = 2; i <= NF; i++) {
+        if (img == "" && $i ~ /^--/) continue
+        if (img == "") { img = $i; continue }
+        if (toupper($i) == "AS" && i < NF) { name = tolower($(i + 1)); break }
+      }
+      if (tolower(img) in stage) img = stage[tolower(img)]
+      if (name != "") stage[name] = img
+      last = img
+      if (target != "" && name == tolower(target)) { print img; found = 1; exit }
+    }
+    END { if (!found && last != "") print last }' "$1"
+}
+
+CONFIG_JSON=""
+IMAGES=""
+FINAL_IMAGE=""
+LANGS=""
+REASONS=""
+read_config() {
+  local dockerfile
+  [ -n "$CONFIG_JSON" ] && return 0
+  CONFIG_JSON=$("$DC" read-configuration --workspace-folder "$WS" --config "$CFG" 2>"$STAGE/read-configuration.log") ||
+    die "couldn't read $CFG (see $STAGE/read-configuration.log)"
+  IMAGES=$(jq -r '.configuration.image // empty' <<<"$CONFIG_JSON")
+  FINAL_IMAGE=$IMAGES
+  dockerfile=$(jq -r '.configuration.build.dockerfile // .configuration.dockerFile // empty' <<<"$CONFIG_JSON")
+  if [ -n "$dockerfile" ]; then
+    case $dockerfile in /*) ;; *) dockerfile=$CFG_DIR/$dockerfile ;; esac
+    if [ -f "$dockerfile" ]; then
+      IMAGES=$(printf '%s\n%s\n' "$IMAGES" "$(from_images "$dockerfile")" | sed '/^$/d')
+      FINAL_IMAGE=$(built_image "$dockerfile" "$(jq -r '.configuration.build.target // empty' <<<"$CONFIG_JSON")")
+    fi
+  fi
+}
+
+# devcontainer.metadata entries of the configured images that are already
+# pulled, so prebuilt images contribute their features and extensions. Generic
+# tooling features are skipped: stock images such as devcontainers/python
+# bundle node, which says nothing about the project's language.
+PULL_IMAGES=0
+image_metadata() {
+  local img
+  have docker || return 0
+  printf '%s\n' "$IMAGES" | while IFS= read -r img; do
+    [ -n "$img" ] || continue
+    if [ "$PULL_IMAGES" = 1 ] && ! docker image inspect "$img" >/dev/null 2>&1; then
+      case $img in
+        *'$'*) ;;
+        *) docker pull "$img" 2>&1 | sed -u 's/^/  /' >&2 || true ;;
+      esac
+    fi
+    docker image inspect -f '{{index .Config.Labels "devcontainer.metadata"}}' "$img" 2>/dev/null | grep '^\[' || true
+  done | jq -c '.[]
+    | select((.id // "") | test("/features/(node|common-utils|git|git-lfs|github-cli|docker-in-docker|docker-outside-of-docker|sshd|desktop-lite)(:|@|$)") | not)' 2>/dev/null || true
+}
+
+detect_langs() {
+  local meta features exts explicit strong="" weak="" lang kind pat match picked="" source="" l known
+  read_config
+  meta=$(image_metadata)
+  features=$({
+    jq -r '(.configuration.features // {}) | keys[]' <<<"$CONFIG_JSON"
+    [ -z "$meta" ] || jq -r '.id // empty' <<<"$meta"
+  } | sed '/^$/d')
+  exts=$({
+    jq -r '(.configuration.customizations.vscode.extensions // []) | .[]' <<<"$CONFIG_JSON"
+    [ -z "$meta" ] || jq -r '(.customizations.vscode.extensions // []) | .[]' <<<"$meta"
+  } | sed '/^$/d')
+  explicit=$(jq -r '(.configuration.customizations.devnvim.languages // []) | .[]' <<<"$CONFIG_JSON")
+
+  while read -r lang kind pat; do
+    [ -n "$lang" ] || continue
+    match=""
+    case $kind in
+      image) [ -z "$IMAGES" ] || match=$(printf '%s\n' "$IMAGES" | grep -Ei -m1 -- "$pat" || true) ;;
+      feature) [ -z "$features" ] || match=$(printf '%s\n' "$features" | grep -Ei -m1 -- "$pat" || true) ;;
+      ext) [ -z "$exts" ] || match=$(printf '%s\n' "$exts" | grep -Fxi -m1 -- "$pat" || true) ;;
+      marker) [ ! -e "$WS/$pat" ] || match=$pat ;;
+    esac
+    [ -n "$match" ] || continue
+    if [ "$lang" = all ]; then
+      for l in $(available_langs); do
+        strong="$strong$l	$kind $match
+"
+      done
+    elif [ "$kind" = marker ]; then
+      weak="$weak$lang	file $match
+"
+    else
+      strong="$strong$lang	$kind $match
+"
+    fi
+  done <<EOF
+$(lang_rules)
+EOF
+
+  if [ -n "$LANGS_OVERRIDE" ]; then
+    picked=$(printf '%s' "$LANGS_OVERRIDE" | tr ', ' '\n\n')
+    source=--langs
+  elif [ -n "$explicit" ]; then
+    picked=$explicit
+    source=customizations.devnvim.languages
+  elif [ -n "$strong" ]; then
+    REASONS=$strong
+  else
+    REASONS=$weak
+  fi
+  if [ -n "$source" ]; then
+    REASONS=""
+    for l in $picked; do
+      if [ "$l" = all ]; then
+        for known in $(available_langs); do
+          REASONS="$REASONS$known	$source
+"
+        done
+      else
+        REASONS="$REASONS$l	$source
+"
+      fi
+    done
+  fi
+
+  LANGS=""
+  for l in $(printf '%s' "$REASONS" | cut -f1 | sort -u); do
+    if [ -f "$LANGS_SRC/$l.lua" ] && [ "$l" != init ] && [ "$l" != base ]; then
+      LANGS="$LANGS${LANGS:+ }$l"
+    elif [ -n "$source" ]; then
+      die "unknown language '$l' from $source (available: $(available_langs | tr '\n' ' '))"
+    fi
+  done
+  REASONS=$(printf '%s' "$REASONS" | sort -u)
+  debug "languages: ${LANGS:-none}"
+}
+
+# ----------------------------------------------------------------------------
+# Config staging
+
+stage_config() {
+  local f n
+  [ -d "$NVIM_SRC" ] || die "no Neovim config at $NVIM_SRC"
+  # Sync into the existing directory: replacing a bind-mounted directory
+  # breaks the mount inside a running container on Docker Desktop.
+  mkdir -p "$STAGE/nvim"
+  if have rsync; then
+    rsync -a --delete --exclude '/.claude/' --exclude '/.git/' --exclude '/.devnvim-id' \
+      "$NVIM_SRC/" "$STAGE/nvim/"
+  else
+    find "$STAGE/nvim" -mindepth 1 -maxdepth 1 ! -name .devnvim-id -exec rm -rf {} +
+    cp -R "$NVIM_SRC/." "$STAGE/nvim/"
+    rm -rf "$STAGE/nvim/.claude" "$STAGE/nvim/.git"
+  fi
+  # A token that identifies this staged copy from inside the container, which
+  # doesn't depend on how the daemon reports host paths.
+  if [ ! -s "$STAGE/nvim/.devnvim-id" ]; then
+    od -An -N8 -tx1 /dev/urandom | tr -d ' \n' >"$STAGE/nvim/.devnvim-id"
+  fi
+  if [ -f "$STAGE/nvim/lua/banana/langs/init.lua" ]; then
+    for f in "$STAGE/nvim/lua/banana/langs/"*.lua; do
+      n=$(basename "$f" .lua)
+      case " init base $LANGS " in
+        *" $n "*) ;;
+        *) rm -f "$f" ;;
+      esac
+    done
+  else
+    log "warning: $LANGS_SRC/init.lua is missing, so the whole config is copied"
+  fi
+  jq -n --arg ws "$WS" --arg id "$ID" --arg langs "$LANGS" --arg nvim "$NVIM_TAG" \
+    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{workspace: $ws, id: $id, languages: ($langs | split(" ") | map(select(length > 0))),
+      nvim: $nvim, stagedAt: $at}' >"$STAGE/devnvim.json"
+}
+
+# ----------------------------------------------------------------------------
+# Container
+
+CID=""
+RUSER=""
+RWS=""
+
+# Features that give the container what the config needs: a compiler and
+# unzip for plugins and Mason, ripgrep and fd for Telescope, and clangd from
+# the distro for C++ (Mason has no arm64 build of it). Node for npm-based
+# tools is downloaded into the data volume instead, so it never shadows a
+# Node the project installs itself.
+features_json() {
+  local pkgs="build-essential,ca-certificates,curl,git,gzip,tar,unzip,ripgrep,fd-find"
+  if [ "${DEVNVIM_NO_FEATURES:-}" = 1 ]; then
+    printf '{}'
+    return
+  fi
+  if [ -n "$FINAL_IMAGE" ] && printf '%s\n' "$FINAL_IMAGE" | grep -qi alpine; then
+    die "Alpine (musl) images aren't supported: the Neovim release builds need glibc"
+  fi
+  case " $LANGS " in *" cpp "*) pkgs="$pkgs,clangd,clang-format" ;; esac
+  # Mason installs Python tools (ruff, pylint) into virtual environments.
+  case " $LANGS " in *" python "*) pkgs="$pkgs,python3-venv" ;; esac
+  jq -cn --arg pkgs "$pkgs" '{"ghcr.io/devcontainers-extra/features/apt-get-packages:1": {packages: $pkgs}}'
+}
+
+container_has_devnvim_mounts() {
+  local mounts
+  mounts=$(docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$CID" 2>/dev/null) || return 1
+  printf '%s\n' "$mounts" | grep -Fqx "$CONFIG_TARGET/nvim" || return 1
+  printf '%s\n' "$mounts" | grep -Fqx "$DATA_TARGET" || return 1
+  [ "$(docker exec "$CID" cat "$CONFIG_TARGET/nvim/.devnvim-id" 2>/dev/null)" = "$(cat "$STAGE/nvim/.devnvim-id")" ]
+}
+
+dc_up() {
+  local recreate=$1 features=$2 args out
+  if [ "$recreate" = 0 ] && [ -f "$STAGE/features.json" ] && [ "$(cat "$STAGE/features.json")" != "$features" ]; then
+    log "the tools this container needs have changed, so it will be recreated"
+    recreate=1
+  fi
+  args=(up --workspace-folder "$WS" --config "$CFG"
+    --mount "type=bind,source=$STAGE/nvim,target=$CONFIG_TARGET/nvim"
+    --mount "type=volume,source=$VOL,target=$DATA_TARGET"
+    --additional-features "$features")
+  [ "$recreate" = 0 ] || args+=(--remove-existing-container)
+  [ "$NO_CACHE" = 0 ] || args+=(--build-no-cache)
+
+  log "starting the dev container (languages: ${LANGS:-none})"
+  debug "$DC ${args[*]}"
+  if ! "$DC" "${args[@]}" >"$STAGE/up.json" 2> >(tee "$STAGE/up.log" | sed -u 's/^/  /' >&2); then
+    out=$(tail -n 1 "$STAGE/up.json" 2>/dev/null | jq -r '[.message, .description] | map(select(. != null)) | join(": ")' 2>/dev/null || true)
+    die "devcontainer up failed${out:+: $out} (log: $STAGE/up.log)"
+  fi
+  out=$(tail -n 1 "$STAGE/up.json")
+  [ "$(jq -r '.outcome // empty' <<<"$out")" = success ] || die "devcontainer up failed (log: $STAGE/up.log)"
+  CID=$(jq -r .containerId <<<"$out")
+  RUSER=$(jq -r .remoteUser <<<"$out")
+  RWS=$(jq -r .remoteWorkspaceFolder <<<"$out")
+
+  if ! container_has_devnvim_mounts; then
+    if [ "$recreate" = 1 ]; then
+      die "the container still lacks the devnvim mounts after recreating it"
+    fi
+    if container_busy; then
+      die "this container was created without devnvim's mounts and is in use (VS Code or a shell may be attached); close those and try again, or run '$PROG rebuild'"
+    fi
+    log "this container was created without devnvim (by VS Code, perhaps), so it will be recreated"
+    dc_up 1 "$features"
+    return
+  fi
+  printf '%s' "$features" >"$STAGE/features.json"
+  jq -n --arg cid "$CID" --arg user "$RUSER" --arg ws "$RWS" \
+    '{containerId: $cid, remoteUser: $user, remoteWorkspaceFolder: $ws}' >"$STAGE/container.json"
+}
+
+# Fills CID, RUSER and RWS from the last `up` if that container still runs.
+load_container() {
+  local state
+  [ -f "$STAGE/container.json" ] || return 1
+  CID=$(jq -r .containerId "$STAGE/container.json")
+  RUSER=$(jq -r .remoteUser "$STAGE/container.json")
+  RWS=$(jq -r .remoteWorkspaceFolder "$STAGE/container.json")
+  state=$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null || true)
+  [ "$state" = true ]
+}
+
+cexec() { docker exec -u "$RUSER" "$CID" "$@"; }
+
+# True when anything other than the dev container's idle entrypoint runs in
+# the container: the devnvim server, a --tty session, a shell, or VS Code.
+# Recreating the container would kill all of those.
+container_busy() {
+  docker top "$CID" -o pid,comm 2>/dev/null | awk 'NR > 1 && $2 != "sh" && $2 != "sleep" && $2 != "docker-init" && $2 != "tini" { found = 1 } END { exit !found }'
+}
+
+prepare_volume() {
+  local uid gid
+  if cexec test -f /etc/alpine-release 2>/dev/null; then
+    die "Alpine (musl) images aren't supported: the Neovim release builds need glibc"
+  fi
+  uid=$(cexec id -u)
+  gid=$(cexec id -g)
+  # A new named volume is owned by root. Hand it to the remote user, and
+  # re-own the contents if the user's uid changed since they were written.
+  docker exec -u 0 "$CID" sh -c '
+    d=$1 uid=$2 gid=$3
+    mkdir -p "$d/bin" "$d/run" "$d/share" "$d/state" "$d/cache"
+    if [ "$(stat -c %u "$d/share")" != "$uid" ]; then
+      chown -R "$uid:$gid" "$d"
+    else
+      chown "$uid:$gid" "$d" "$d/bin" "$d/run" "$d/share" "$d/state" "$d/cache"
+    fi' _ "$DATA_TARGET" "$uid" "$gid"
+}
+
+# Downloads Neovim (pinned to the host's version so :connect speaks the same
+# protocol on both sides), the tree-sitter CLI, and Node into the data volume.
+provision_tools() {
+  local refresh=${1:-0} status
+  log "checking Neovim $NVIM_TAG, tree-sitter $TREE_SITTER_TAG, and Node $NODE_MAJOR in the container"
+  status=$(cexec env DATA="$DATA_TARGET" NVIM_TAG="$NVIM_TAG" TS_TAG="$TREE_SITTER_TAG" \
+    NODE_MAJOR="$NODE_MAJOR" REFRESH="$refresh" sh -c '
+    set -e
+    command -v curl >/dev/null 2>&1 || { echo "curl is missing in the container" >&2; exit 3; }
+    # Give up on stalled downloads rather than hanging.
+    fetch() { curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 60 "$@"; }
+    case $(uname -m) in
+      x86_64 | amd64) nvim_arch=x86_64 arch=x64 ;;
+      aarch64 | arm64) nvim_arch=arm64 arch=arm64 ;;
+      *) echo "unsupported architecture $(uname -m)" >&2; exit 3 ;;
+    esac
+    mkdir -p "$DATA/bin" "$DATA/nvim" "$DATA/tree-sitter" "$DATA/node"
+
+    nvim_dir=$DATA/nvim/$NVIM_TAG
+    if [ "$REFRESH" = 1 ] || [ ! -x "$nvim_dir/bin/nvim" ]; then
+      echo "downloading Neovim $NVIM_TAG ($nvim_arch)" >&2
+      tmp=$(mktemp -d "$DATA/nvim-download.XXXXXX")
+      fetch "https://github.com/neovim/neovim/releases/download/$NVIM_TAG/nvim-linux-$nvim_arch.tar.gz" | tar -xzf - -C "$tmp"
+      rm -rf "$nvim_dir"
+      mv "$tmp/nvim-linux-$nvim_arch" "$nvim_dir"
+      rm -rf "$tmp"
+    fi
+    ln -sfn "../nvim/$NVIM_TAG/bin/nvim" "$DATA/bin/nvim"
+    "$DATA/bin/nvim" --version >/dev/null || { echo "the downloaded Neovim does not run in this image" >&2; exit 3; }
+
+    # Node for Mason (prettier, pyright, ts_ls, eslint_d). Neovim appends this
+    # to PATH, so a node the image already has always takes precedence.
+    # Failures only cost npm-based tools, so each step is checked by hand
+    # instead of letting set -e stop the whole provisioning.
+    if [ "$REFRESH" = 1 ] || ! "$DATA/node/current/bin/node" --version >/dev/null 2>&1; then
+      node_ok=0
+      name=$(fetch "https://nodejs.org/dist/latest-v$NODE_MAJOR.x/SHASUMS256.txt" |
+        awk -v suffix="-linux-$arch.tar.gz" "substr(\$2, length(\$2) - length(suffix) + 1) == suffix { print \$2; exit }") || name=""
+      if [ -n "$name" ]; then
+        dir=${name%.tar.gz}
+        echo "downloading $dir" >&2
+        tmp=$(mktemp -d "$DATA/node-download.XXXXXX")
+        if fetch "https://nodejs.org/dist/latest-v$NODE_MAJOR.x/$name" | tar -xzf - -C "$tmp" &&
+          rm -rf "$DATA/node/$dir" && mv "$tmp/$dir" "$DATA/node/$dir" && ln -sfn "$dir" "$DATA/node/current"; then
+          node_ok=1
+        fi
+        rm -rf "$tmp"
+      fi
+      [ "$node_ok" = 1 ] || echo "warning: couldn'\''t install Node, so npm-based tools may not install unless the image has node" >&2
+    fi
+
+    # The release build of tree-sitter needs glibc 2.39. Older images get a
+    # build made against an older glibc instead (see install_compat_tree_sitter).
+    ts_dir=$DATA/tree-sitter/$TS_TAG
+    if [ "$REFRESH" != 1 ]; then
+      for dir in "$ts_dir" "$ts_dir-compat"; do
+        if [ -x "$dir/tree-sitter" ] && "$dir/tree-sitter" --version >/dev/null 2>&1; then
+          ln -sfn "../tree-sitter/${dir##*/}/tree-sitter" "$DATA/bin/tree-sitter"
+          echo "tree-sitter=ok"
+          exit 0
+        fi
+      done
+    fi
+    if [ "$REFRESH" = 1 ] || [ ! -x "$ts_dir/tree-sitter" ]; then
+      echo "downloading tree-sitter $TS_TAG ($arch)" >&2
+      mkdir -p "$ts_dir"
+      if fetch "https://github.com/tree-sitter/tree-sitter/releases/download/$TS_TAG/tree-sitter-linux-$arch.gz" |
+        gzip -dc >"$ts_dir/tree-sitter.part" && chmod +x "$ts_dir/tree-sitter.part"; then
+        mv "$ts_dir/tree-sitter.part" "$ts_dir/tree-sitter"
+      else
+        rm -f "$ts_dir/tree-sitter.part"
+        echo "warning: couldn'\''t download tree-sitter $TS_TAG, so parsers won'\''t compile in this container" >&2
+        echo "tree-sitter=missing"
+        exit 0
+      fi
+    fi
+    if "$ts_dir/tree-sitter" --version >/dev/null 2>&1; then
+      ln -sfn "../tree-sitter/$TS_TAG/tree-sitter" "$DATA/bin/tree-sitter"
+      echo "tree-sitter=ok"
+    else
+      echo "tree-sitter=compat:$arch"
+    fi
+  ') || die "couldn't install Neovim into the container (see the messages above)"
+  case $status in
+    *tree-sitter=compat:*) install_compat_tree_sitter "${status##*tree-sitter=compat:}" "$refresh" ;;
+  esac
+}
+
+# Builds the tree-sitter CLI against Debian bullseye's glibc (2.31) once per
+# version and architecture, caches it on the host, and copies it into the data
+# volume. Used when the image's glibc is older than the 2.39 the release build
+# needs, as on Debian bookworm or Ubuntu 22.04. A failure only costs syntax
+# highlighting, so it warns instead of stopping.
+install_compat_tree_sitter() {
+  local arch=$1 refresh=${2:-0} platform tools bin part target uid gid
+  case $arch in
+    x64) platform=linux/amd64 ;;
+    arm64) platform=linux/arm64 ;;
+    *) log "warning: no tree-sitter build for $arch, so parsers won't compile in this container"; return 0 ;;
+  esac
+  tools=$CACHE_ROOT/tools
+  bin=$tools/tree-sitter-$TREE_SITTER_TAG-linux-$arch-glibc2.31
+  mkdir -p "$tools"
+  if [ ! -x "$bin" ]; then
+    if [ "$refresh" = 0 ] && [ -n "$(find "$bin.failed" -mtime -1 2>/dev/null)" ]; then
+      log "warning: building tree-sitter failed within the last day (log: $bin.log), so parsers won't compile in this container; '$PROG rebuild --no-cache' tries again"
+      return 0
+    fi
+    log "this image's glibc is too old for the tree-sitter release, so building one that fits (once per version, a few minutes)"
+    part=$bin.part.$$
+    if ! BUILDER=$(docker create --platform "$platform" rust:1-bullseye sh -c '
+        apt-get update -qq && apt-get install -y -qq libclang-dev >/dev/null &&
+        cargo install tree-sitter-cli --version "$0" --locked --root /opt/ts' \
+      "${TREE_SITTER_TAG#v}" 2>"$bin.log") ||
+      ! docker start -a "$BUILDER" 2>&1 | tee -a "$bin.log" | sed -u 's/^/  /' >&2 ||
+      ! docker cp "$BUILDER:/opt/ts/bin/tree-sitter" "$part" >/dev/null 2>>"$bin.log"; then
+      # Record a failure only when the build itself exited with an error, not
+      # when this run was interrupted or the download couldn't start.
+      if [ -n "$BUILDER" ] &&
+        [ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$BUILDER" 2>/dev/null)" != "exited 0" ] &&
+        [ "$(docker inspect -f '{{.State.Status}}' "$BUILDER" 2>/dev/null)" = exited ]; then
+        touch "$bin.failed"
+      fi
+      [ -z "$BUILDER" ] || docker rm -f "$BUILDER" >/dev/null 2>&1 || true
+      BUILDER=""
+      rm -f "$part"
+      log "warning: building tree-sitter failed (log: $bin.log), so parsers won't compile in this container"
+      return 0
+    fi
+    docker rm -f "$BUILDER" >/dev/null 2>&1 || true
+    BUILDER=""
+    chmod +x "$part"
+    mv "$part" "$bin"
+    rm -f "$bin.failed"
+  fi
+  target=$DATA_TARGET/tree-sitter/$TREE_SITTER_TAG-compat
+  uid=$(cexec id -u)
+  gid=$(cexec id -g)
+  docker exec -u 0 "$CID" mkdir -p "$target"
+  docker cp "$bin" "$CID:$target/tree-sitter" >/dev/null
+  docker exec -u 0 "$CID" chown -R "$uid:$gid" "$target"
+  if cexec sh -c '"$1/tree-sitter" --version >/dev/null && ln -sfn "../tree-sitter/${1##*/}/tree-sitter" "$2/bin/tree-sitter"' \
+    _ "$target" "$DATA_TARGET"; then
+    log "installed tree-sitter $TREE_SITTER_TAG built for older glibc"
+  else
+    log "warning: the rebuilt tree-sitter doesn't run in this container either, so parsers won't compile"
+  fi
+}
+
+container_up() {
+  local recreate=${1:-0} features
+  # The images get pulled for the build anyway; pulling first lets their
+  # metadata inform detection on the very first open.
+  PULL_IMAGES=1
+  detect_langs
+  stage_config
+  features=$(features_json)
+  if [ "$recreate" = 0 ] && load_container && container_has_devnvim_mounts; then
+    if [ "$(cat "$STAGE/features.json" 2>/dev/null)" = "$features" ]; then
+      debug "reusing running container $CID"
+    elif container_busy; then
+      # Recreating would kill the sessions running in it and any unsaved work.
+      log "note: '${LANGS:-none}' needs tools this container lacks, but it's in use (Neovim, a shell, or VS Code); close those and open again, or run '$PROG rebuild'"
+    else
+      dc_up 0 "$features"
+    fi
+  else
+    dc_up "$recreate" "$features"
+  fi
+  prepare_volume
+  provision_tools "$([ "$recreate" = 1 ] && [ "$NO_CACHE" = 1 ] && echo 1 || echo 0)"
+}
+
+# ----------------------------------------------------------------------------
+# Neovim server
+
+exec_env_args() {
+  printf '%s\n' \
+    --remote-env "XDG_CONFIG_HOME=$CONFIG_TARGET" \
+    --remote-env "XDG_DATA_HOME=$DATA_TARGET/share" \
+    --remote-env "XDG_STATE_HOME=$DATA_TARGET/state" \
+    --remote-env "XDG_CACHE_HOME=$DATA_TARGET/cache" \
+    --remote-env "DEVNVIM=1" \
+    --remote-env "DEVNVIM_BIN=$DATA_TARGET/bin" \
+    --remote-env "DEVNVIM_FALLBACK_PATH=$NODE_BIN_DIR" \
+    --remote-env "DEVNVIM_LANGS=$LANGS" \
+    --remote-env "DEVNVIM_PROJECT=$(basename "$WS")"
+}
+
+EXEC_ENV=()
+load_exec_env() {
+  local line
+  EXEC_ENV=()
+  while IFS= read -r line; do
+    EXEC_ENV+=("$line")
+  done <<EOF
+$(exec_env_args)
+EOF
+}
+
+# True when the server process recorded in the pid file is alive. The command
+# line check stops a pid reused after a container restart from counting.
+server_running() {
+  cexec sh -c '
+    pid=$(cat "$1.pid" 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+      tr "\000" " " <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "--listen $1"' _ "$SERVER_SOCK" 2>/dev/null
+}
+
+# True when the server has finished starting (VimEnter has fired), isn't in
+# the middle of quitting, and answers. During the first start lazy.nvim
+# installs plugins inside init.lua, and a busy server (:make, :!) doesn't
+# answer at all.
+server_ready() {
+  cexec sh -c '[ -S "$1" ] && [ "$(timeout -s KILL 10 "$2" --server "$1" --remote-expr "v:vim_did_enter && v:exiting is v:null" 2>/dev/null)" = 1 ]' \
+    _ "$SERVER_SOCK" "$NVIM_BIN" 2>/dev/null
+}
+
+server_start() {
+  load_exec_env
+  log "starting Neovim in the container"
+  # Started through `devcontainer exec` so it gets the same environment as an
+  # interactive session (remoteEnv and the user's shell profile).
+  if ! "$DC" exec --workspace-folder "$WS" --config "$CFG" "${EXEC_ENV[@]}" sh -c '
+    sock=$1 nvim=$2 log=$3
+    mkdir -p "$(dirname "$sock")"
+    pid=$(cat "$sock.pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null &&
+      tr "\000" " " <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- "--listen $sock"; then
+      exit 3
+    fi
+    rm -f "$sock"
+    if command -v setsid >/dev/null 2>&1; then
+      nohup setsid "$nvim" --headless --listen "$sock" </dev/null >>"$log" 2>&1 &
+    else
+      nohup "$nvim" --headless --listen "$sock" </dev/null >>"$log" 2>&1 &
+    fi
+    echo "$!" >"$sock.pid"' _ "$SERVER_SOCK" "$NVIM_BIN" "$DATA_TARGET/state/devnvim-server.log" >/dev/null 2>"$STAGE/exec.log"; then
+    die "couldn't start Neovim in the container (see $STAGE/exec.log)"
+  fi
+  jq -n --arg langs "$LANGS" --arg nvim "$NVIM_TAG" '{languages: $langs, nvim: $nvim}' >"$STAGE/server.json"
+}
+
+# The server reads its config once, so a different language set or Neovim
+# version only takes effect after it restarts.
+warn_if_server_stale() {
+  local langs nvim
+  [ -f "$STAGE/server.json" ] || return 0
+  langs=$(jq -r .languages "$STAGE/server.json")
+  nvim=$(jq -r .nvim "$STAGE/server.json")
+  if [ "$langs" != "$LANGS" ] || [ "$nvim" != "$NVIM_TAG" ]; then
+    log "note: Neovim in the container started with languages '${langs:-none}' and $nvim; quit it (:qa) and open again to use '${LANGS:-none}' and $NVIM_TAG"
+  fi
+}
+
+# Number of plugin repositories lazy.nvim has cloned so far.
+plugin_progress() {
+  cexec sh -c 'find "$1" -mindepth 2 -maxdepth 2 -name .git 2>/dev/null | wc -l' _ "$DATA_TARGET/share/nvim/lazy" 2>/dev/null |
+    tr -d ' ' || echo 0
+}
+
+# Prints prompt, running, down, or busy (no answer within five seconds, as while
+# a :! command runs) for the container server, using the probe script.
+server_probe() {
+  cexec sh -c 'timeout -s KILL 5 "$1" -l "$2" "$3" 2>/dev/null || echo busy' _ "$NVIM_BIN" "$CONTAINER_PROBE" "$SERVER_SOCK" 2>/dev/null |
+    tail -n 1 || echo down
+}
+
+# ready, prompt (waiting for input), or busy (running a command, or starting).
+STATE=ready
+
+# Waits for a server this run started, which may spend minutes installing
+# plugins before it's ready.
+wait_for_start() {
+  local timeout=${DEVNVIM_READY_TIMEOUT:-900} start now last="" count
+  start=$(date +%s)
+  while ! server_ready; do
+    now=$(date +%s)
+    if ! server_running; then
+      cexec tail -n 20 "$DATA_TARGET/state/devnvim-server.log" >&2 2>/dev/null || true
+      die "Neovim in the container exited before it was ready (log above)"
+    fi
+    if [ $((now - start)) -ge "$timeout" ]; then
+      die "Neovim in the container didn't become ready within ${timeout}s (see $DATA_TARGET/state/devnvim-server.log in the container)"
+    fi
+    count=$(plugin_progress)
+    if [ "$count" != "$last" ]; then
+      log "waiting for Neovim in the container to finish starting (plugins installed: $count)"
+      last=$count
+    fi
+    sleep 1
+  done
+}
+
+# Container plus a headless server. A server that is running but not answering
+# is never replaced: it may hold unsaved work. It is given a short while, then
+# reported as busy or waiting at a prompt, which attaching a window resolves.
+# One that is quitting is waited out and then started again.
+serve() {
+  local timeout start
+  container_up
+  if server_running; then
+    warn_if_server_stale
+    timeout=${DEVNVIM_BUSY_TIMEOUT:-30}
+    start=$SECONDS
+    while server_running && ! server_ready; do
+      if [ "$(server_probe)" = prompt ]; then
+        STATE=prompt
+        log "Neovim in the container is waiting at a prompt (such as Press ENTER); attach to it and answer the prompt"
+        return
+      fi
+      if [ $((SECONDS - start)) -ge "$timeout" ]; then
+        STATE=busy
+        log "Neovim in the container is busy (still starting, quitting, or running a command in a window attached to it)"
+        return
+      fi
+      sleep 1
+    done
+    if server_running; then
+      STATE=ready
+      return
+    fi
+    log "Neovim in the container has just exited, so starting it again"
+  fi
+  server_start
+  wait_for_start
+  STATE=ready
+}
+
+# ----------------------------------------------------------------------------
+# Socket bridge
+
+# Prints a process's command line, from /proc where there is one (Linux) and
+# from ps otherwise (macOS).
+pid_command() {
+  if [ -r "/proc/$1/cmdline" ]; then
+    tr '\000' ' ' <"/proc/$1/cmdline" 2>/dev/null
+  else
+    ps -ww -p "$1" -o command= 2>/dev/null
+  fi
+}
+
+# Prints the recorded bridge pid only if that process is still this bridge.
+bridge_pid() {
+  local pid
+  pid=$(cat "$STAGE/bridge.pid" 2>/dev/null) || return 1
+  case $pid in '' | *[!0-9]*) return 1 ;; esac
+  pid_command "$pid" | grep -qF "bridge.lua listen $UI_SOCK" || return 1
+  printf '%s\n' "$pid"
+}
+
+bridge_alive() {
+  [ -S "$UI_SOCK" ] && bridge_pid >/dev/null || return 1
+  [ "$(cat "$STAGE/bridge.cid" 2>/dev/null)" = "$CID" ]
+}
+
+# True when UIs are connected through the bridge (each has a docker exec
+# child). When children can't be listed, assume there are some, so nothing
+# live gets killed.
+bridge_has_sessions() {
+  local pid
+  pid=$(bridge_pid) || return 1
+  if have pgrep; then
+    pgrep -P "$pid" >/dev/null 2>&1
+  elif [ -d /proc/self ]; then
+    grep -qs "^PPid:[[:space:]]*$pid\$" /proc/[0-9]*/status
+  else
+    return 0
+  fi
+}
+
+bridge_stop() {
+  local pid
+  if pid=$(bridge_pid); then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$STAGE/bridge.pid" "$STAGE/bridge.cid" "$UI_SOCK"
+}
+
+bridge_start() {
+  local i=0
+  [ -f "$BRIDGE_SRC" ] || die "missing $BRIDGE_SRC"
+  bridge_stop
+  nohup nvim -l "$BRIDGE_SRC" listen "$UI_SOCK" -- \
+    docker exec -i -u "$RUSER" "$CID" "$NVIM_BIN" -l "$CONTAINER_BRIDGE" connect "$SERVER_SOCK" \
+    </dev/null >>"$STAGE/bridge.log" 2>&1 &
+  printf '%s' "$!" >"$STAGE/bridge.pid"
+  printf '%s' "$CID" >"$STAGE/bridge.cid"
+  while [ ! -S "$UI_SOCK" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 50 ] || return 1
+    sleep 0.1
+  done
+}
+
+# True when the bridge reaches the container server. A busy server answers
+# nothing, so it can't be told apart from a broken bridge and counts as reached.
+bridge_probe() {
+  local out
+  if out=$(with_timeout 15 nvim -l "$PROBE_SRC" "$UI_SOCK" 2>/dev/null); then
+    [ "$out" != down ]
+  else
+    [ "$STATE" = busy ]
+  fi
+}
+
+# serve plus a running host bridge.
+start_bridge_layer() {
+  serve
+  if ! bridge_alive; then
+    bridge_start || true
+  fi
+}
+
+ATTACH=connect
+REASON=""
+ATTACHED_UIS=-1
+PREVIOUS_HOST=""
+
+# Everything :DevOpen needs. When the socket bridge can't reach the server,
+# ATTACH becomes tty so callers fall back to a terminal session.
+prepare() {
+  start_bridge_layer
+  # A busy server answers nothing, so the bridge can't be checked end to end.
+  if [ "$STATE" = busy ] && bridge_alive; then
+    return 0
+  fi
+  # A server that was quitting when serve() looked at it removes its socket
+  # moments later. If it has gone, start a fresh one before judging the bridge.
+  if ! bridge_probe && ! server_running; then
+    log "Neovim in the container has just exited, so starting it again"
+    server_start
+    wait_for_start
+    STATE=ready
+  fi
+  if ! bridge_probe; then
+    if bridge_has_sessions; then
+      # Restarting would disconnect the windows already using it.
+      ATTACH=tty
+      REASON="the socket bridge isn't answering and other windows are still using it"
+    else
+      log "the bridge didn't answer, restarting it"
+      if ! { bridge_start && bridge_probe; }; then
+        tail -n 20 "$STAGE/bridge.log" >&2 2>/dev/null || true
+        bridge_stop
+        ATTACH=tty
+        REASON="can't reach Neovim through the socket bridge (log: $STAGE/bridge.log)"
+      fi
+    fi
+    if [ "$ATTACH" = tty ]; then
+      log "$REASON; using a terminal session instead"
+      return 0
+    fi
+  fi
+  if [ "$STATE" = ready ]; then
+    handshake
+  fi
+}
+
+# Asks the container server how many windows are attached and which host
+# session it would return to, and records --host-server when no window is
+# attached. Done here, with a timeout, so :DevOpen never waits on the server.
+handshake() {
+  local set=v:false addr out
+  [ "$HOST_SERVER_SET" = 1 ] && set=v:true
+  addr=$(printf '%s' "$HOST_SERVER" | sed "s/'/''/g")
+  if out=$(with_timeout 15 nvim --headless --server "$UI_SOCK" --remote-expr \
+    "luaeval('require(\"banana.devnvim\").handshake(_A)', {'set': $set, 'addr': '$addr'})" 2>/dev/null) &&
+    ATTACHED_UIS=$(jq -r '.uis' <<<"$out" 2>/dev/null) && [ -n "$ATTACHED_UIS" ]; then
+    PREVIOUS_HOST=$(jq -r '.previous // ""' <<<"$out")
+  else
+    ATTACHED_UIS=-1
+    debug "handshake with the container server failed: $out"
+  fi
+}
+
+print_prepare_json() {
+  jq -n --arg attach "$ATTACH" --arg reason "$REASON" --arg state "$STATE" --argjson uis "$ATTACHED_UIS" \
+    --arg previous "$PREVIOUS_HOST" --arg sock "$UI_SOCK" --arg ws "$WS" \
+    --arg cid "$CID" --arg user "$RUSER" --arg rws "$RWS" --arg langs "$LANGS" --arg nvim "$NVIM_TAG" \
+    '{attach: $attach, reason: $reason, state: $state, attachedUis: $uis, previousHostServer: $previous,
+      uiSock: $sock, workspace: $ws, containerId: $cid, remoteUser: $user, remoteWorkspaceFolder: $rws,
+      languages: ($langs | split(" ") | map(select(length > 0))), containerNvim: $nvim}'
+}
+
+# ----------------------------------------------------------------------------
+# Commands
+
+setup_common() {
+  require_tools
+  find_devcontainer
+  find_workspace
+  resolve_versions
+}
+
+attach_ui() {
+  unlock_project
+  case $STATE in
+    prompt) log "note: Neovim in the container is waiting at a prompt; answer it once the window appears" ;;
+    busy) log "note: Neovim in the container is busy, so the window may take a moment to draw" ;;
+  esac
+  exec nvim --server "$UI_SOCK" --remote-ui
+}
+
+open_tty() {
+  load_exec_env
+  unlock_project
+  exec "$DC" exec --workspace-folder "$WS" --config "$CFG" "${EXEC_ENV[@]}" \
+    --remote-env "TERM=${TERM:-xterm-256color}" --remote-env "COLORTERM=${COLORTERM:-truecolor}" \
+    "$NVIM_BIN" ${NVIM_ARGS[@]+"${NVIM_ARGS[@]}"}
+}
+
+cmd_detect() {
+  setup_common
+  detect_langs
+  if [ "$JSON" = 1 ]; then
+    jq -n --arg ws "$WS" --arg langs "$LANGS" --arg reasons "$REASONS" \
+      '{workspace: $ws, languages: ($langs | split(" ") | map(select(length > 0))),
+        reasons: ($reasons | split("\n") | map(select(length > 0) | split("\t") | {language: .[0], reason: .[1]}))}'
+    return
+  fi
+  if [ -n "$REASONS" ]; then
+    printf '%s\n' "$REASONS" | awk -F '\t' '{ printf "%-8s %s\n", $1, $2 }'
+  fi
+  echo "languages: ${LANGS:-none (base config only; pass --langs to choose)}"
+}
+
+cmd_up() {
+  setup_common
+  require_docker
+  lock_project
+  container_up
+  log "container $CID is up (user $RUSER, workspace $RWS)"
+}
+
+cmd_serve() {
+  setup_common
+  require_docker
+  lock_project
+  serve
+  log "Neovim ($STATE) is listening at $SERVER_SOCK in container $CID"
+}
+
+cmd_bridge() {
+  setup_common
+  require_docker
+  lock_project
+  start_bridge_layer
+  if bridge_alive; then
+    log "the bridge is listening at $UI_SOCK"
+  else
+    die "the socket bridge didn't start (see $STAGE/bridge.log)"
+  fi
+}
+
+cmd_prepare() {
+  setup_common
+  require_docker
+  lock_project
+  prepare
+  if [ "$JSON" = 1 ]; then
+    print_prepare_json
+  elif [ "$ATTACH" = connect ]; then
+    log "ready: attach with '$PROG attach' or 'nvim --server $UI_SOCK --remote-ui'"
+  else
+    log "ready for '$PROG open --tty' only"
+  fi
+}
+
+cmd_open() {
+  setup_common
+  require_docker
+  lock_project
+  if [ "$TTY" = 1 ]; then
+    container_up
+    open_tty
+  fi
+  if [ ${#NVIM_ARGS[@]} -gt 0 ]; then
+    log "note: nvim arguments are only passed through with --tty"
+  fi
+  prepare
+  if [ "$ATTACH" = tty ]; then
+    open_tty
+  fi
+  attach_ui
+}
+
+cmd_attach() {
+  setup_common
+  require_docker
+  if load_container && bridge_alive && server_running; then
+    if ! server_ready; then
+      case $(server_probe) in
+        prompt) STATE=prompt ;;
+        *) STATE=busy ;;
+      esac
+    fi
+    attach_ui
+  fi
+  lock_project
+  log "nothing to attach to yet, starting it"
+  prepare
+  if [ "$ATTACH" = tty ]; then
+    open_tty
+  fi
+  attach_ui
+}
+
+cmd_shell() {
+  setup_common
+  require_docker
+  if ! load_container; then
+    lock_project
+    container_up
+    unlock_project
+  fi
+  exec "$DC" exec --workspace-folder "$WS" --config "$CFG" \
+    --remote-env "TERM=${TERM:-xterm-256color}" --remote-env "COLORTERM=${COLORTERM:-truecolor}" \
+    --remote-env "DEVNVIM_BIN=$DATA_TARGET/bin" \
+    sh -c 'export PATH="$DEVNVIM_BIN:$PATH"; exec "$(command -v bash || command -v sh)" -l'
+}
+
+find_containers() {
+  docker ps -aq --filter "label=devcontainer.local_folder=$WS" --filter "label=devcontainer.config_file=$CFG"
+}
+
+cmd_status() {
+  local containers server=stopped bridge=no lock=same
+  setup_common
+  require_docker
+  containers=$(find_containers | tr '\n' ' ')
+  if load_container; then
+    if server_ready; then
+      server=ready
+    elif server_running; then
+      case $(server_probe) in
+        prompt) server="waiting at a prompt (attach and answer it)" ;;
+        *) server="busy (still starting, or running a command)" ;;
+      esac
+    fi
+    bridge_alive && bridge=yes
+  fi
+  if [ -f "$STAGE/nvim/lazy-lock.json" ] && ! cmp -s "$STAGE/nvim/lazy-lock.json" "$NVIM_SRC/lazy-lock.json"; then
+    lock="differs from the repo (plugins were updated inside the container; the next open resets it)"
+  fi
+  if [ "$JSON" = 1 ]; then
+    jq -n --arg ws "$WS" --arg id "$ID" --arg c "$containers" --arg s "$server" --arg b "$bridge" \
+      --arg sock "$UI_SOCK" '{workspace: $ws, id: $id, containers: ($c | split(" ") | map(select(length > 0))),
+      server: $s, bridge: ($b == "yes"), uiSock: $sock}'
+    return
+  fi
+  echo "workspace:  $WS"
+  echo "state:      $STAGE"
+  echo "languages:  $(jq -r '.languages | join(" ")' "$STAGE/devnvim.json" 2>/dev/null || echo unknown)"
+  echo "containers: ${containers:-none}"
+  echo "server:     $server"
+  echo "bridge:     $bridge ($UI_SOCK)"
+  echo "data:       $VOL"
+  echo "lock file:  $lock"
+}
+
+cmd_down() {
+  local containers
+  setup_common
+  require_docker
+  lock_project
+  bridge_stop
+  containers=$(find_containers)
+  if [ -n "$containers" ]; then
+    # shellcheck disable=SC2086
+    docker stop $containers >/dev/null
+    log "stopped $(printf '%s\n' "$containers" | wc -l | tr -d ' ') container(s); the data volume $VOL is kept"
+  else
+    log "no container to stop"
+  fi
+}
+
+cmd_rebuild() {
+  setup_common
+  require_docker
+  lock_project
+  bridge_stop
+  container_up 1
+  log "rebuilt container $CID; run '$PROG' or :DevOpen to attach"
+}
+
+cmd_nuke() {
+  local containers
+  setup_common
+  require_docker
+  lock_project
+  bridge_stop
+  containers=$(find_containers)
+  if [ -n "$containers" ]; then
+    # shellcheck disable=SC2086
+    docker rm -f $containers >/dev/null
+  fi
+  docker volume rm "$VOL" >/dev/null 2>&1 || true
+  # Move the state aside while still holding the lock, so a waiting run can't
+  # take a lock that is about to be deleted.
+  mv "$STAGE" "$STAGE.removing.$$"
+  LOCK_DIR=""
+  rm -rf "$STAGE.removing.$$"
+  log "removed the container(s), the volume $VOL, and $STAGE"
+}
+
+main() {
+  parse_args "$@"
+  case $CMD in
+    help) usage ;;
+    detect) cmd_detect ;;
+    up) cmd_up ;;
+    serve) cmd_serve ;;
+    bridge) cmd_bridge ;;
+    prepare) cmd_prepare ;;
+    open) cmd_open ;;
+    attach) cmd_attach ;;
+    shell) cmd_shell ;;
+    status) cmd_status ;;
+    down) cmd_down ;;
+    rebuild) cmd_rebuild ;;
+    nuke) cmd_nuke ;;
+  esac
+}
+
+main "$@"

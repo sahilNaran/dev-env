@@ -14,6 +14,7 @@ NC='\033[0m' # No Color
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_DIR="$HOME/.config"
+mkdir -p "$CONFIG_DIR" "$HOME/.local/bin"
 
 echo -e "${GREEN}Dev Environment Installer${NC}"
 echo "======================================"
@@ -96,6 +97,42 @@ else
     git clone https://github.com/tmux-plugins/tpm "$TPM_DIR"
     echo -e "${GREEN}TPM installed${NC}"
     echo -e "${YELLOW}Note: Launch tmux and press prefix + I (Ctrl-Space + Shift-I) to install plugins${NC}"
+fi
+echo ""
+
+# devnvim: open projects in their dev containers with this Neovim config
+echo "devnvim"
+echo "-------"
+chmod +x "$SCRIPT_DIR/bin/devnvim"
+create_symlink "$SCRIPT_DIR/bin/devnvim" "$HOME/.local/bin/devnvim" "devnvim" || true
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) echo -e "${YELLOW}~/.local/bin isn't on your PATH; add it to run devnvim${NC}" ;;
+esac
+if ! command -v docker &> /dev/null; then
+    if [ "$OS" = "Darwin" ]; then
+        echo -e "${YELLOW}docker not found: install Docker Desktop${NC}"
+    else
+        echo -e "${YELLOW}docker not found: install Docker Engine, or on WSL enable Docker Desktop's WSL integration${NC}"
+    fi
+fi
+if ! command -v devcontainer &> /dev/null && [ ! -x "$HOME/.devcontainers/bin/devcontainer" ]; then
+    echo -e "${YELLOW}devcontainer CLI not found. Install it with:${NC}"
+    echo "  curl -fsSL https://raw.githubusercontent.com/devcontainers/cli/main/scripts/install.sh | sh"
+    echo "  or, with Node 20 or later: npm install -g @devcontainers/cli"
+fi
+for tool in jq rsync; do
+    if ! command -v "$tool" &> /dev/null; then
+        echo -e "${YELLOW}$tool not found (macOS: brew install $tool; Debian/Ubuntu: sudo apt install $tool)${NC}"
+    fi
+done
+if command -v nvim &> /dev/null; then
+    nvim_minor="$(nvim --version | sed -n '1s/^NVIM v0\.\([0-9]*\).*/\1/p')"
+    if [ -n "$nvim_minor" ] && [ "$nvim_minor" -lt 12 ]; then
+        echo -e "${YELLOW}devnvim needs Neovim 0.12 or later for :connect${NC}"
+    fi
+else
+    echo -e "${YELLOW}nvim not found: devnvim needs Neovim 0.12 or later${NC}"
 fi
 echo ""
 
@@ -212,3 +249,4 @@ else
 fi
 echo ""
 echo "For nvim LSP servers, run :Mason inside nvim"
+echo "To work inside a project's dev container, run devnvim in it or :DevOpen in nvim"
