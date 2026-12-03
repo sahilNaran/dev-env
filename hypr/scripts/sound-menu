@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Sound panel for the bar, like the macOS one: a volume slider, then pick the output and the input.
+Run it again (or click outside, or press Escape) to close it."""
+from ctypes import CDLL
+
+CDLL("libgtk4-layer-shell.so")  # has to load before GTK does
+
+import json
+import re
+import subprocess
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+ICON = {
+    "speaker": "\U000f057e", "low": "\U000f0580", "off": "\U000f0581",
+    "display": "\U000f0379", "headphones": "\U000f02cb", "usb": "\U000f04c3",
+    "mic": "\U000f036c", "mic-off": "\U000f036d", "check": "\U000f012c",
+}
+
+CSS = """
+window { background: transparent; }
+.panel {
+  background: rgba(30, 30, 36, 0.93);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 10px;
+  color: #f2f2f7;
+  font-family: "Inter";
+  font-size: 13px;
+}
+.title { font-weight: 600; padding: 2px 6px 9px; }
+.head { font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.5); padding: 0 6px 4px; }
+separator { background: rgba(255, 255, 255, 0.12); min-height: 1px; margin: 9px 6px; }
+button.row {
+  background: none; border: none; box-shadow: none; outline: none;
+  padding: 5px 6px; border-radius: 8px; min-height: 0;
+  color: inherit; font-weight: 400;
+}
+button.row:hover, button.row:focus-visible { background: rgba(255, 255, 255, 0.12); }
+button.row.plain { padding: 6px; }
+.disc {
+  min-width: 28px; min-height: 28px; border-radius: 14px;
+  background: rgba(255, 255, 255, 0.14); color: #ffffff;
+  font-family: "JetBrainsMono Nerd Font"; font-size: 15px;
+}
+.disc.on { background: #0a84ff; }
+.sub { color: rgba(255, 255, 255, 0.5); }
+scale { padding: 0; margin: 0 4px 2px; min-height: 26px; outline: none; }
+scale:focus-visible trough { outline: none; }
+scale trough {
+  min-height: 26px; border-radius: 13px; border: none;
+  background: rgba(255, 255, 255, 0.14);
+}
+scale highlight { min-height: 26px; border-radius: 13px; border: none; background: #ffffff; }
+scale slider {
+  min-width: 26px; min-height: 26px; margin: 0; border-radius: 13px; border: none; outline: none;
+  background: #ffffff;
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 1px 5px rgba(0, 0, 0, 0.35);
+}
+.glyph { font-family: "JetBrainsMono Nerd Font"; font-size: 15px; color: rgba(0, 0, 0, 0.62); margin-left: 10px; }
+"""
+
+
+def pactl(*args):
+    return subprocess.run(["pactl", *args], capture_output=True, text=True).stdout.strip()
+
+
+def devices(kind):
+    """Sinks or sources as (name, title, subtitle, icon, volume, muted), without the monitor sources."""
+    out = []
+    for d in json.loads(pactl("-f", "json", "list", kind) or "[]"):
+        props = d.get("properties", {})
+        if props.get("device.class") == "monitor":
+            continue
+        name, desc, dev = d["name"], d.get("description", d["name"]), props.get("device.description")
+        title, sub = desc, ""
+        if dev and desc.startswith(dev):
+            title, sub = dev, re.sub(r"\s*\[.*\]$", "", desc[len(dev):]).strip()
+        if "hdmi" in name and props.get("node.nick"):
+            title, sub = props["node.nick"], "HDMI / DisplayPort"
+
+        if kind == "sources":
+            icon = "mic"
+        elif "hdmi" in name:
+            icon = "display"
+        elif props.get("device.bus") == "bluetooth" or props.get("device.form_factor") in ("headphone", "headset"):
+            icon = "headphones"
+        elif props.get("device.bus") == "usb":
+            icon = "usb"
+        else:
+            icon = "speaker"
+
+        levels = [int(v["value_percent"].rstrip("%")) for v in d.get("volume", {}).values()] or [0]
+        out.append((name, title, sub, icon, max(levels), bool(d.get("mute"))))
+    return out
+
+
+class Slider(Gtk.Overlay):
+    """Fat pill slider with an icon sitting inside its left end."""
+
+    def __init__(self, on_change):
+        super().__init__()
+        self.on_change = on_change
+        self.quiet = False
+        self.touched = 0.0
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.set_focusable(False)
+        self.scale.connect("value-changed", self.changed)
+        self.set_child(self.scale)
+        self.glyph = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.CENTER, can_target=False)
+        self.glyph.add_css_class("glyph")
+        self.add_overlay(self.glyph)
+
+    def changed(self, scale):
+        if not self.quiet:
+            self.touched = time.monotonic()
+            self.on_change(int(scale.get_value()))
+
+    def show_level(self, value, glyph):
+        self.glyph.set_text(glyph)
+        if time.monotonic() - self.touched < 0.5:  # don't fight the hand that's dragging
+            return
+        self.quiet = True
+        self.scale.set_value(value)
+        self.quiet = False
+
+
+class Panel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.shown = {}
+        self.pending = 0
+
+        LayerShell.init_for_window(self)
+        LayerShell.set_namespace(self, "sound-menu")
+        LayerShell.set_layer(self, LayerShell.Layer.TOP)
+        LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self, edge, True)
+
+        # The window covers the screen and is see-through, so a click anywhere off the panel closes it
+        backdrop = Gtk.Box()
+        self.set_child(backdrop)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda _g, _n, x, y: backdrop.pick(x, y, Gtk.PickFlags.DEFAULT) is backdrop and self.close())
+        backdrop.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, key, *_: key == Gdk.KEY_Escape and self.close())
+        self.add_controller(keys)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.END, valign=Gtk.Align.START,
+                        hexpand=True, margin_top=8, margin_end=8, width_request=330)
+        panel.add_css_class("panel")
+        backdrop.append(panel)
+
+        panel.append(self.text("Sound", "title"))
+        self.volume = Slider(lambda v: self.set_level("sink", "@DEFAULT_SINK@", v))
+        panel.append(self.volume)
+
+        panel.append(Gtk.Separator())
+        panel.append(self.text("Output", "head"))
+        self.outputs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        panel.append(self.outputs)
+
+        panel.append(Gtk.Separator())
+        panel.append(self.text("Input", "head"))
+        self.mic = Slider(lambda v: self.set_level("source", "@DEFAULT_SOURCE@", v))
+        self.mic.set_margin_bottom(6)
+        panel.append(self.mic)
+        self.inputs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        panel.append(self.inputs)
+
+        panel.append(Gtk.Separator())
+        settings = Gtk.Button(child=self.text("Sound Settings…"))
+        settings.add_css_class("row")
+        settings.add_css_class("plain")
+        settings.connect("clicked", self.open_settings)
+        panel.append(settings)
+
+        self.refresh()
+        self.watch()
+
+    @staticmethod
+    def text(label, css=None):
+        w = Gtk.Label(label=label, xalign=0)
+        if css:
+            w.add_css_class(css)
+        return w
+
+    def set_level(self, kind, target, value):
+        subprocess.Popen(["pactl", f"set-{kind}-volume", target, f"{value}%"])
+        if value > 0:
+            subprocess.Popen(["pactl", f"set-{kind}-mute", target, "0"])
+
+    def choose(self, kind, name):
+        pactl(f"set-default-{kind}", name)
+        self.refresh()
+
+    def open_settings(self, *_):
+        subprocess.Popen(["pavucontrol"], start_new_session=True)
+        self.close()
+
+    def refresh(self):
+        self.pending = 0
+        for kind, plural, box, slider in (("sink", "sinks", self.outputs, self.volume),
+                                          ("source", "sources", self.inputs, self.mic)):
+            current = pactl(f"get-default-{kind}")
+            found = devices(plural)
+            level, muted = next(((d[4], d[5]) for d in found if d[0] == current), (0, False))
+            if kind == "source":
+                glyph = ICON["mic-off" if muted else "mic"]
+            else:
+                glyph = ICON["off" if muted or level == 0 else "low" if level < 50 else "speaker"]
+            slider.show_level(0 if muted else min(level, 100), glyph)
+
+            listing = (current, [d[:4] for d in found])
+            if self.shown.get(kind) == listing:
+                continue
+            self.shown[kind] = listing
+            while child := box.get_first_child():
+                box.remove(child)
+            for name, title, sub, icon, _level, _muted in found:
+                box.append(self.device_row(kind, name, title, sub, icon, name == current))
+        return False
+
+    def device_row(self, kind, name, title, sub, icon, active):
+        line = Gtk.Box(spacing=10)
+        disc = Gtk.Label(label=ICON[icon])
+        disc.add_css_class("disc")
+        if active:
+            disc.add_css_class("on")
+        line.append(disc)
+        line.append(Gtk.Label(label=title, xalign=0))
+        if sub:
+            extra = Gtk.Label(label=sub, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            extra.add_css_class("sub")
+            line.append(extra)
+        row = Gtk.Button(child=line)
+        row.add_css_class("row")
+        row.connect("clicked", lambda _b: self.choose(kind, name))
+        return row
+
+    def watch(self):
+        """Follow changes made elsewhere: the volume keys, a device being plugged in."""
+        self.events = Gio.Subprocess.new(["pactl", "subscribe"], Gio.SubprocessFlags.STDOUT_PIPE)
+        self.lines = Gio.DataInputStream.new(self.events.get_stdout_pipe())
+        self.connect("close-request", lambda _w: self.events.force_exit())
+        self.lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_event)
+
+    def on_event(self, stream, result):
+        line, _ = stream.read_line_finish_utf8(result)
+        if line is None:
+            return
+        if re.search(r"on (sink|source|server|card) ", line) and not self.pending:
+            self.pending = GLib.timeout_add(80, self.refresh)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_event)
+
+
+def activate(app):
+    if app.get_active_window():  # second launch: the bar icon was clicked again
+        app.get_active_window().close()
+        return
+    style = Gtk.CssProvider()
+    style.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    Panel(app).present()
+
+
+app = Gtk.Application(application_id="local.sound-menu")
+app.connect("activate", activate)
+app.run(None)

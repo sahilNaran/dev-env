@@ -1,0 +1,17 @@
+@import url("/etc/xdg/swaync/style.css");
+
+:root {
+  --cc-bg: rgba(28, 28, 34, 0.72);
+  --noti-bg: 44, 44, 52;
+  --noti-bg-alpha: 0.78;
+  --noti-border-color: rgba(255, 255, 255, 0.12);
+  --bg-selected: rgb(10, 132, 255);
+  --border-radius: 14px;
+  --font-size-body: 13px;
+  --font-size-summary: 14px;
+  --notification-icon-size: 44px;
+}
+* { font-family: "Inter", "JetBrainsMono Nerd Font"; }
+.control-center { border-radius: 16px; border: 1px solid rgba(255, 255, 255, 0.12); padding: 6px; }
+.widget-buttons-grid flowboxchild > button { border-radius: 12px; min-height: 46px; font-size: 20px; }
+.widget-title > label { font-size: 16px; font-weight: 600; }

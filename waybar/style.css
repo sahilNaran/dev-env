@@ -1,0 +1,30 @@
+* {
+  font-family: "Inter", "JetBrainsMono Nerd Font";
+  font-size: 13px;
+  font-weight: 500;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+}
+window#waybar { background: rgba(20, 20, 26, 0.55); color: #f2f2f7; }
+#custom-menu { font-size: 16px; padding: 0 12px 0 16px; }
+#workspaces { margin: 5px 6px; }
+#workspaces button {
+  padding: 0 8px; margin: 0 1px; border-radius: 6px;
+  font-weight: 600; color: rgba(255, 255, 255, 0.85);
+  box-shadow: none; text-shadow: none; background: transparent;
+}
+#workspaces button.empty { color: rgba(255, 255, 255, 0.3); }
+#workspaces button:hover { background: rgba(255, 255, 255, 0.18); }
+#workspaces button.visible { background: rgba(255, 255, 255, 0.16); color: #ffffff; }
+#workspaces button.active { background: rgba(255, 255, 255, 0.92); color: #1c1c1e; }
+#workspaces button.urgent { background: #ff453a; color: #ffffff; }
+#window { padding: 0 10px; font-weight: 600; }
+#tray, #custom-search, #bluetooth, #network, #wireplumber, #custom-notification { padding: 0 9px; }
+#custom-search, #bluetooth, #network, #wireplumber, #custom-notification { font-size: 16px; }
+#bluetooth.off, #bluetooth.disabled, #network.disconnected, #network.disabled, #wireplumber.muted { color: rgba(255, 255, 255, 0.4); }
+#clock { padding: 0 16px 0 8px; }
+tooltip { background: rgba(30, 30, 36, 0.96); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 8px; }
+tooltip label { color: #f2f2f7; }
+#cpu, #custom-gpu { padding: 0 8px; font-size: 12px; font-weight: 500; color: rgba(255, 255, 255, 0.75); font-feature-settings: "tnum"; }
+#custom-gpu.hot { color: #ff6b61; }

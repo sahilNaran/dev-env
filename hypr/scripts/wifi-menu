@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Wi-Fi panel for the bar, laid out like the macOS one: pick a network to join it.
+T="$HOME/.config/rofi"
+menu() { rofi -dmenu -i -show-icons -markup-rows -p "Wi-Fi" -theme-str "@import \"$T/menu.rasi\"" "$@"; }
+head_row() { printf '<span size="small" weight="600" foreground="#ffffff80">%s</span>' "$1"; }
+line='<span size="3000" foreground="#ffffff40">────────────────────────────────────────────────────────────────────────</span>'
+
+label=() icon=() act=()
+add() { label+=("$1"); icon+=("$2"); act+=("$3"); }
+show() {
+  local i o
+  for i in "${!label[@]}"; do
+    o=()
+    [ -n "${icon[$i]}" ] && o+=(icon "${icon[$i]}")
+    [ -z "${act[$i]}" ] && o+=(nonselectable true)
+    printf '%s\0' "${label[$i]}"; (IFS=$'\x1f'; printf '%s' "${o[*]}"); printf '\n'
+  done | menu -format i -theme-str "listview { lines: $(( ${#label[@]} > 14 ? 14 : ${#label[@]} )); }" "$@"
+}
+
+if [ "$(nmcli radio wifi)" != enabled ]; then
+  add "Turn Wi-Fi On" "" on
+  [ -n "$(show)" ] && nmcli radio wifi on
+  exit
+fi
+
+bars=(󰤟 󰤢 󰤥 󰤨)
+mapfile -t saved < <(nmcli -g NAME connection show)
+ssids=() secs=() known=() other=()
+while IFS= read -r l; do
+  inuse=${l%%:*}; rest=${l#*:}
+  signal=${rest%%:*}; rest=${rest#*:}
+  sec=${rest%%:*}; ssid=${rest#*:}
+  ssid=${ssid//\\:/:}
+  [ -z "$ssid" ] && continue
+  dup=; for s in "${ssids[@]}"; do [ "$s" = "$ssid" ] && dup=1; done; [ -n "$dup" ] && continue
+  n=${#ssids[@]}; ssids+=("$ssid"); secs+=("$sec")
+  name=$ssid; [ ${#name} -gt 30 ] && name="${name:0:29}…"
+  name=${name//&/&amp;}; name=${name//</&lt;}
+  lock=" "; [ -n "$sec" ] && [ "$sec" != "--" ] && lock="󰌾"
+  level=$(( signal >= 75 ? 3 : signal >= 50 ? 2 : signal >= 25 ? 1 : 0 ))
+  text="$name"$'\t'"<span foreground=\"#ffffffb0\">$lock  ${bars[$level]}</span>"
+  if [ "$inuse" = "*" ]; then known=("$n|$text|$T/icons/wifi-on.svg" "${known[@]}"); continue; fi
+  is=; for s in "${saved[@]}"; do [ "$s" = "$ssid" ] && is=1; done
+  if [ -n "$is" ]; then known+=("$n|$text|$T/icons/wifi.svg"); else other+=("$n|$text|$T/icons/wifi.svg"); fi
+done < <(nmcli -t -f IN-USE,SIGNAL,SECURITY,SSID device wifi list --rescan no)
+nmcli device wifi rescan >/dev/null 2>&1 &
+
+rows() { local r; for r in "$@"; do IFS='|' read -r n text ic <<<"$r"; add "$text" "$ic" "net:$n"; done; }
+if [ ${#known[@]} -gt 0 ]; then add "$(head_row "Known Networks")" "" ""; rows "${known[@]}"; fi
+if [ ${#other[@]} -gt 0 ]; then
+  [ ${#known[@]} -gt 0 ] && add "$line" "" ""
+  add "$(head_row "Other Networks")" "" ""; rows "${other[@]}"
+fi
+add "$line" "" ""
+add "Turn Wi-Fi Off" "" off
+add "Wi-Fi Settings…" "" settings
+
+i=$(show -selected-row 1); [ -z "$i" ] && exit
+case "${act[$i]}" in
+  off) nmcli radio wifi off; exit ;;
+  settings) exec nm-connection-editor ;;
+  net:*) n=${act[$i]#net:} ;;
+  *) exit ;;
+esac
+
+ssid=${ssids[$n]}
+is=; for s in "${saved[@]}"; do [ "$s" = "$ssid" ] && is=1; done
+if [ -n "$is" ]; then
+  out=$(nmcli connection up id "$ssid" 2>&1)
+elif [ -n "${secs[$n]}" ] && [ "${secs[$n]}" != "--" ]; then
+  pass=$(rofi -dmenu -no-show-icons -password -p "Password for $ssid" -theme-str "@import \"$T/menu.rasi\"" \
+    -theme-str 'mainbox { children: [ inputbar ]; } inputbar { children: [ prompt, entry ]; spacing: 10px; } entry { placeholder: ""; }')
+  [ -z "$pass" ] && exit
+  out=$(nmcli device wifi connect "$ssid" password "$pass" 2>&1)
+else
+  out=$(nmcli device wifi connect "$ssid" 2>&1)
+fi && notify-send "Wi-Fi" "Connected to $ssid" || notify-send "Wi-Fi" "Couldn't connect to $ssid: $out"

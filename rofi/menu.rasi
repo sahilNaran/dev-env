@@ -1,0 +1,10 @@
+/* macOS-style dropdown under the bar, used by the Wi-Fi and power menus */
+window { location: north east; anchor: north east; x-offset: -8px; y-offset: 8px; width: 376px; border-radius: 14px; background-color: #1e1e24b8; }
+mainbox { padding: 8px; spacing: 2px; children: [ inputbar, listview ]; }
+inputbar { padding: 6px 8px 8px; children: [ prompt ]; }
+prompt { font: "Inter Semi Bold 10.5"; text-color: #ffffff; }
+listview { lines: 10; spacing: 0px; }
+element { padding: 5px 8px; spacing: 10px; border-radius: 7px; }
+element-icon { size: 24px; }
+element-text { font: "Inter 10.5"; tab-stops: [ 262px ]; }
+element selected.normal, element selected.active, element selected.urgent { background-color: #ffffff24; text-color: #ffffff; }

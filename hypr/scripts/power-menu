@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Menu behind the logo at the left of the bar.
+line='<span size="3000" foreground="#ffffff40">──────────────────────────────────────────────</span>'
+choice=$(printf '%s\n%s\n%s\0nonselectable\x1ftrue\n%s\n%s\n' "Lock Screen" "Log Out…" "$line" "Restart…" "Shut Down…" |
+  rofi -dmenu -i -no-show-icons -markup-rows -theme-str "@import \"$HOME/.config/rofi/menu.rasi\"" \
+    -theme-str 'window { location: north west; anchor: north west; x-offset: 8px; width: 190px; } mainbox { children: [ listview ]; } listview { lines: 5; }')
+case "$choice" in
+  Lock*)    hyprlock ;;
+  "Log Out"*) uwsm stop 2>/dev/null || hyprctl dispatch 'hl.dsp.exit()' ;;
+  Restart*) systemctl reboot ;;
+  Shut*)    systemctl poweroff ;;
+esac

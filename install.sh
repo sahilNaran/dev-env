@@ -214,6 +214,21 @@ if [ "$OS" = "Darwin" ]; then
     echo ""
 fi
 
+# Linux-specific: Hyprland desktop (bar, menus, terminal, audio)
+if [ "$OS" = "Linux" ]; then
+    echo "Hyprland Desktop Setup (Linux only)"
+    echo "-----------------------------------"
+    for dir in hypr waybar rofi swaync kitty pipewire wireplumber; do
+        create_symlink "$SCRIPT_DIR/$dir" "$CONFIG_DIR/$dir" "$dir" || true
+    done
+    echo "  Packages (Arch): hyprland hyprpaper hyprlock hyprpolkitagent waybar swaync rofi kitty"
+    echo "                   networkmanager bluez-utils blueman pavucontrol wl-clipboard cliphist grim slurp"
+    echo "                   inter-font ttf-jetbrains-mono-nerd papirus-icon-theme noise-suppression-for-voice"
+    echo "  Then enable:     systemctl --user enable --now waybar swaync hyprpaper hyprpolkitagent"
+    echo -e "${YELLOW}  Monitor names (DP-2, DP-3) and the Vocaster device name are specific to this machine${NC}"
+    echo ""
+fi
+
 # Check OS-specific dependencies
 echo "System Dependencies"
 echo "-------------------"

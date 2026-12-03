@@ -1,0 +1,25 @@
+configuration {
+  modi: "drun,run";
+  show-icons: true;
+  icon-theme: "Papirus-Dark";
+  drun-display-format: "{name}";
+  display-drun: "󰍉";
+  display-run: "󰍉";
+}
+* { background-color: transparent; text-color: #f2f2f7; font: "Inter 13"; }
+window {
+  width: 620px; location: center; anchor: center; y-offset: -120px;
+  border-radius: 14px; border: 1px; border-color: #ffffff24;
+  background-color: #1c1c22c8;
+}
+mainbox { padding: 10px; spacing: 6px; children: [ inputbar, listview ]; }
+inputbar { padding: 10px 12px; spacing: 12px; children: [ prompt, entry ]; }
+prompt { font: "JetBrainsMono Nerd Font 17"; text-color: #ffffff99; vertical-align: 0.5; }
+entry { font: "Inter 18"; placeholder: "Search"; placeholder-color: #ffffff59; vertical-align: 0.5; }
+listview { lines: 7; fixed-height: false; spacing: 2px; scrollbar: false; }
+element { padding: 8px 10px; spacing: 12px; border-radius: 8px; }
+element normal.normal, element alternate.normal, element normal.active, element alternate.active,
+element normal.urgent, element alternate.urgent { background-color: transparent; text-color: #f2f2f7; }
+element selected.normal, element selected.active, element selected.urgent { background-color: #0a84ffd9; text-color: #ffffff; }
+element-icon { size: 28px; vertical-align: 0.5; background-color: transparent; }
+element-text { vertical-align: 0.5; background-color: transparent; text-color: inherit; }

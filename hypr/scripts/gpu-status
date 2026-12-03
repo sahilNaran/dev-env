@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# GPU usage and temperature for the bar.
+IFS=, read -r name util temp used total power < <(nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw --format=csv,noheader,nounits) || exit 0
+t() { echo "${1# }"; }
+temp=$(t "$temp"); temp=${temp%.*}
+printf '{"text":"%s%%  %s°","tooltip":"%s\\nMemory: %s / %s MiB\\nPower: %s W","class":"%s"}\n' \
+  "$(t "$util")" "$temp" "$(t "$name")" "$(t "$used")" "$(t "$total")" "$(t "$power")" "$([ "$temp" -ge 80 ] && echo hot)"

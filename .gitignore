@@ -8,5 +8,16 @@
 !/swiftbar/
 !/bin/
 
+# Linux desktop (Hyprland on Arch)
+!/hypr/
+!/waybar/
+!/rofi/
+!/swaync/
+!/kitty/
+!/pipewire/
+!/wireplumber/
+*.bak
+/hypr/look-options.html
+
 # TPM-managed tmux plugins (cloned by install.sh + `prefix + I`, never committed)
 /tmux/plugins/

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Bluetooth panel for the bar, laid out like the macOS one: pick a device to connect or disconnect it.
+T="$HOME/.config/rofi"
+menu() { rofi -dmenu -i -show-icons -markup-rows -p "$1" -theme-str "@import \"$T/menu.rasi\"" "${@:2}"; }
+head_row() { printf '<span size="small" weight="600" foreground="#ffffff80">%s</span>' "$1"; }
+line='<span size="3000" foreground="#ffffff40">────────────────────────────────────────────────────────────────────────</span>'
+esc() { local t=$1; t=${t//&/&amp;}; t=${t//</&lt;}; printf '%s' "$t"; }
+
+label=() icon=() act=()
+add() { label+=("$1"); icon+=("$2"); act+=("$3"); }
+show() {
+  local i o
+  for i in "${!label[@]}"; do
+    o=()
+    [ -n "${icon[$i]}" ] && o+=(icon "${icon[$i]}")
+    [ -z "${act[$i]}" ] && o+=(nonselectable true)
+    printf '%s\0' "${label[$i]}"; (IFS=$'\x1f'; printf '%s' "${o[*]}"); printf '\n'
+  done | menu "$1" -format i -theme-str "listview { lines: $(( ${#label[@]} > 14 ? 14 : ${#label[@]} )); }" "${@:2}"
+}
+kind() {
+  case "$1" in
+    audio*) echo audio ;; input-mouse*) echo mouse ;; input-keyboard*) echo keyboard ;;
+    phone*) echo phone ;; input-gaming*) echo gamepad ;; computer*) echo computer ;; *) echo generic ;;
+  esac
+}
+
+if ! bluetoothctl show | grep -q 'Powered: yes'; then
+  add "Turn Bluetooth On" "" on
+  [ -n "$(show Bluetooth)" ] && bluetoothctl power on >/dev/null
+  exit
+fi
+
+macs=() names=() state=() on=() off=()
+while read -r _ mac name; do
+  [ -z "$mac" ] && continue
+  info=$(bluetoothctl info "$mac")
+  k=$(kind "$(sed -n 's/^\s*Icon: //p' <<<"$info")")
+  bat=$(sed -n 's/^\s*Battery Percentage: .*(\([0-9]*\)).*/\1%/p' <<<"$info")
+  n=${#macs[@]}; macs+=("$mac"); names+=("$name")
+  if grep -q 'Connected: yes' <<<"$info"; then
+    state+=(yes); on+=("$n|$(esc "$name")"$'\t'"<span foreground=\"#ffffffb0\">${bat:-Connected}</span>|$T/icons/bt-$k-on.svg")
+  else
+    state+=(no); off+=("$n|$(esc "$name")|$T/icons/bt-$k.svg")
+  fi
+done < <(bluetoothctl devices Paired)
+
+add "$(head_row "Devices")" "" ""
+for r in "${on[@]}" "${off[@]}"; do IFS='|' read -r n text ic <<<"$r"; add "$text" "$ic" "dev:$n"; done
+[ ${#macs[@]} -eq 0 ] && add '<span foreground="#ffffff80">No paired devices</span>' "" ""
+add "$line" "" ""
+add "Pair New Device…" "" pair
+add "Turn Bluetooth Off" "" off
+add "Bluetooth Settings…" "" settings
+
+i=$(show Bluetooth -selected-row $(( ${#macs[@]} > 0 ? 1 : 3 ))); [ -z "$i" ] && exit
+case "${act[$i]}" in
+  off) bluetoothctl power off >/dev/null; exit ;;
+  settings) exec blueman-manager ;;
+  dev:*)
+    n=${act[$i]#dev:}
+    if [ "${state[$n]}" = yes ]; then
+      bluetoothctl disconnect "${macs[$n]}" >/dev/null && notify-send "Bluetooth" "Disconnected ${names[$n]}"
+    else
+      bluetoothctl connect "${macs[$n]}" >/dev/null && notify-send "Bluetooth" "Connected to ${names[$n]}" ||
+        notify-send "Bluetooth" "Couldn't connect to ${names[$n]}"
+    fi
+    exit ;;
+  pair) ;;
+  *) exit ;;
+esac
+
+# Pair a new device: look for 8 seconds, then list what answered
+notify-send -t 8000 "Bluetooth" "Looking for devices. Put yours in pairing mode."
+bluetoothctl --timeout 8 scan on >/dev/null 2>&1
+label=() icon=() act=() found=() fnames=()
+add "$(head_row "Nearby Devices")" "" ""
+while read -r _ mac name; do
+  [ -z "$mac" ] && continue
+  case " ${macs[*]} " in *" $mac "*) continue ;; esac
+  [ "${name//-/:}" = "$mac" ] && continue
+  k=$(kind "$(bluetoothctl info "$mac" | sed -n 's/^\s*Icon: //p')")
+  add "$(esc "$name")" "$T/icons/bt-$k.svg" "new:${#found[@]}"; found+=("$mac"); fnames+=("$name")
+done < <(bluetoothctl devices)
+[ ${#found[@]} -eq 0 ] && add '<span foreground="#ffffff80">Nothing found</span>' "" ""
+i=$(show "Pair New Device" -selected-row 1); [ -z "$i" ] && exit
+case "${act[$i]}" in new:*) n=${act[$i]#new:} ;; *) exit ;; esac
+if bluetoothctl pair "${found[$n]}" >/dev/null 2>&1; then
+  bluetoothctl trust "${found[$n]}" >/dev/null; bluetoothctl connect "${found[$n]}" >/dev/null
+  notify-send "Bluetooth" "Paired with ${fnames[$n]}"
+else
+  notify-send "Bluetooth" "Couldn't pair with ${fnames[$n]}. Try Bluetooth Settings."
+fi

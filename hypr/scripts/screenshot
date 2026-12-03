@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Screenshots, macOS-style: saved to ~/Pictures/Screenshots and copied to the clipboard.
+# usage: screenshot full|region|window
+dir="$HOME/Pictures/Screenshots"
+mkdir -p "$dir"
+file="$dir/Screenshot $(date '+%Y-%m-%d at %H.%M.%S').png"
+
+case "$1" in
+  full)
+    grim -o "$(hyprctl activeworkspace -j | python3 -c 'import json,sys; print(json.load(sys.stdin)["monitor"])')" "$file" ;;
+  region)
+    area=$(slurp -d -b 00000055 -c ffffffdd -w 1) || exit 0
+    grim -g "$area" "$file" ;;
+  window)
+    area=$(hyprctl activewindow -j | python3 -c '
+import json, sys
+w = json.load(sys.stdin)
+print("%d,%d %dx%d" % (w["at"][0], w["at"][1], w["size"][0], w["size"][1]))' 2>/dev/null) || exit 0
+    grim -g "$area" "$file" ;;
+  *) echo "usage: screenshot full|region|window" >&2; exit 1 ;;
+esac
+
+[ -s "$file" ] || exit 1
+wl-copy --type image/png < "$file"
+notify-send -a Screenshot -i "$file" "Screenshot" "Copied to the clipboard and saved to Pictures"
