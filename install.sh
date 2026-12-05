@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Cross-platform dev-env installer for Mac and Linux
-# Sets up neovim and tmux configurations via symlinks
+# Sets up neovim, tmux, and (on Linux) the Hyprland desktop and zsh via symlinks
 
 set -e
 
@@ -221,10 +221,26 @@ if [ "$OS" = "Linux" ]; then
     for dir in hypr waybar rofi swaync kitty pipewire wireplumber; do
         create_symlink "$SCRIPT_DIR/$dir" "$CONFIG_DIR/$dir" "$dir" || true
     done
+
+    # zsh with the Powerlevel10k prompt, matching the Mac's terminal
+    for pair in zshrc:.zshrc zshenv:.zshenv p10k.zsh:.p10k.zsh; do
+        create_symlink "$SCRIPT_DIR/zsh/${pair%%:*}" "$HOME/${pair##*:}" "${pair##*:}" || true
+    done
+    P10K_DIR="$HOME/.local/share/powerlevel10k"
+    if [ -d "$P10K_DIR" ]; then
+        echo -e "${GREEN}Powerlevel10k already installed${NC}"
+    else
+        echo "Installing Powerlevel10k..."
+        git clone --depth=1 --branch v1.20.0 https://github.com/romkatv/powerlevel10k.git "$P10K_DIR"
+        echo -e "${GREEN}Powerlevel10k installed${NC}"
+    fi
+
     echo "  Packages (Arch): hyprland hyprpaper hyprlock hyprpolkitagent waybar swaync rofi kitty"
     echo "                   networkmanager bluez-utils blueman pavucontrol wl-clipboard cliphist grim slurp"
     echo "                   inter-font ttf-jetbrains-mono-nerd papirus-icon-theme noise-suppression-for-voice"
+    echo "                   zsh zsh-syntax-highlighting ttf-meslo-nerd jq"
     echo "  Then enable:     systemctl --user enable --now waybar swaync hyprpaper hyprpolkitagent"
+    echo "  Login shell:     chsh -s /usr/bin/zsh"
     echo -e "${YELLOW}  Monitor names (DP-2, DP-3) and the Vocaster device name are specific to this machine${NC}"
     echo ""
 fi

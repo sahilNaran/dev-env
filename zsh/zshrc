@@ -1,0 +1,41 @@
+# zsh on the Arch PC, set up to match the Mac: Powerlevel10k prompt, command colouring,
+# and shared history. The Mac's tool paths (Homebrew, nvm, bun, and so on) stay on the Mac.
+
+# Powerlevel10k instant prompt. Keep it near the top: anything that asks for input
+# (password prompts, y/n questions) must go above this block.
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+  source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+fi
+
+# install.sh clones Powerlevel10k here. To change the prompt, run `p10k configure` or edit ~/.p10k.zsh.
+source ~/.local/share/powerlevel10k/powerlevel10k.zsh-theme
+[[ ! -f ~/.p10k.zsh ]] || source ~/.p10k.zsh
+
+HISTFILE=$HOME/.zhistory
+SAVEHIST=1000
+HISTSIZE=999
+setopt share_history
+setopt hist_expire_dups_first
+setopt hist_ignore_dups
+setopt hist_verify
+
+# Up and down search history for lines that start with what is already typed.
+bindkey '^[[A' history-search-backward
+bindkey '^[[B' history-search-forward
+
+# macOS binds these in /etc/zshrc. Arch doesn't, so without them Delete types "~".
+# Home and End send different codes inside tmux, hence two of each.
+bindkey '^[[3~' delete-char
+bindkey '^[[H'  beginning-of-line
+bindkey '^[[1~' beginning-of-line
+bindkey '^[[F'  end-of-line
+bindkey '^[[4~' end-of-line
+
+# Tab completion.
+autoload -Uz compinit && compinit
+
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+
+# Colours commands as they are typed. It has to load last.
+source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
