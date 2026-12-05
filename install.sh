@@ -239,6 +239,7 @@ if [ "$OS" = "Linux" ]; then
     echo "                   networkmanager bluez-utils blueman pavucontrol wl-clipboard cliphist grim slurp"
     echo "                   inter-font ttf-jetbrains-mono-nerd papirus-icon-theme noise-suppression-for-voice"
     echo "                   zsh zsh-syntax-highlighting ttf-meslo-nerd jq"
+    echo "                   pacman-contrib arch-audit gtk4-layer-shell python-gobject"
     echo "  Then enable:     systemctl --user enable --now waybar swaync hyprpaper hyprpolkitagent"
     echo "  Login shell:     chsh -s /usr/bin/zsh"
     echo -e "${YELLOW}  Monitor names (DP-2, DP-3) and the Vocaster device name are specific to this machine${NC}"

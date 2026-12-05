@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Calendar panel for the bar, like clicking the clock on macOS: today's date above a month to page through.
+The arrows, the scroll wheel, and Left/Right change the month; the month's name or Home returns to today.
+Run it again (or click outside, or press Escape) to close it."""
+from ctypes import CDLL
+
+CDLL("libgtk4-layer-shell.so")  # has to load before GTK does
+
+import calendar
+import datetime
+import locale
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+CSS = """
+window { background: transparent; }
+.panel {
+  background: rgba(30, 30, 36, 0.93);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 14px 12px 12px;
+  color: #f2f2f7;
+  font-family: "Inter";
+  font-size: 13px;
+}
+.weekday { font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px; color: #ff453a; padding: 0 6px; }
+.date { font-size: 22px; font-weight: 600; padding: 1px 6px 0; }
+separator { background: rgba(255, 255, 255, 0.12); min-height: 1px; margin: 12px 6px 8px; }
+button {
+  background: none; border: none; box-shadow: none; outline: none;
+  min-height: 26px; padding: 0; border-radius: 13px; color: inherit;
+}
+button:hover, button:focus-visible { background: rgba(255, 255, 255, 0.12); }
+button.month { padding: 0 8px 0 6px; border-radius: 8px; font-weight: 600; }
+button.nav {
+  min-width: 26px; color: rgba(255, 255, 255, 0.7);
+  font-family: "JetBrainsMono Nerd Font"; font-size: 15px;
+}
+button.nav:hover { color: #ffffff; }
+.initial { font-size: 11.5px; font-weight: 600; color: rgba(255, 255, 255, 0.45); padding: 8px 0 4px; }
+.day { min-width: 30px; min-height: 30px; border-radius: 15px; font-feature-settings: "tnum"; }
+.day.dim { color: rgba(255, 255, 255, 0.28); }
+.day.today { background: #ff453a; color: #ffffff; font-weight: 700; }
+"""
+
+
+def first_weekday():
+    """The locale's first day of the week, counted the way Python does (Monday is 0)."""
+    try:
+        first, anchor = subprocess.run(["locale", "first_weekday", "week-1stday"],
+                                       capture_output=True, text=True).stdout.split()
+        start = datetime.datetime.strptime(anchor, "%Y%m%d") + datetime.timedelta(days=int(first) - 1)
+        return start.weekday()
+    except (OSError, ValueError):
+        return 0
+
+
+class Panel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.today = datetime.date.today()
+        self.shown = self.today.replace(day=1)
+        self.weeks = calendar.Calendar(first_weekday())
+
+        LayerShell.init_for_window(self)
+        LayerShell.set_namespace(self, "calendar-menu")
+        LayerShell.set_layer(self, LayerShell.Layer.TOP)
+        LayerShell.set_keyboard_mode(self, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self, edge, True)
+
+        # The window covers the screen and is see-through, so a click anywhere off the panel closes it
+        backdrop = Gtk.Box()
+        self.set_child(backdrop)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda _g, _n, x, y: backdrop.pick(x, y, Gtk.PickFlags.DEFAULT) is backdrop and self.close())
+        backdrop.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.END, valign=Gtk.Align.START,
+                        hexpand=True, margin_top=8, margin_end=8)
+        panel.add_css_class("panel")
+        backdrop.append(panel)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect("scroll", lambda _c, _dx, dy: self.turn(1 if dy > 0 else -1))
+        panel.add_controller(scroll)
+
+        panel.append(self.text(self.today.strftime("%A").upper(), "weekday"))
+        panel.append(self.text(self.today.strftime("%-d %B %Y"), "date"))
+        panel.append(Gtk.Separator())
+
+        bar = Gtk.Box(spacing=2)
+        self.month = Gtk.Label(xalign=0)
+        title = self.button(self.month, "month", lambda _b: self.show_month(self.today))
+        title.set_hexpand(True)
+        title.set_halign(Gtk.Align.START)
+        bar.append(title)
+        bar.append(self.button(Gtk.Label(label="\U000f0141"), "nav", lambda _b: self.turn(-1)))
+        bar.append(self.button(Gtk.Label(label="\U000f0142"), "nav", lambda _b: self.turn(1)))
+        panel.append(bar)
+
+        self.grid = Gtk.Grid(column_spacing=6, row_spacing=2, margin_start=6, margin_end=6)
+        for column, day in enumerate(self.weeks.iterweekdays()):
+            self.grid.attach(self.text(calendar.day_abbr[day][0], "initial", centre=True), column, 0, 1, 1)
+        self.days = [self.text("", "day", centre=True) for _ in range(42)]  # six weeks, so the height never jumps
+        for i, cell in enumerate(self.days):
+            self.grid.attach(cell, i % 7, 1 + i // 7, 1, 1)
+        panel.append(self.grid)
+        self.show_month(self.today)
+
+    @staticmethod
+    def text(label, css, centre=False):
+        w = Gtk.Label(label=label, xalign=0.5 if centre else 0)
+        if centre:
+            w.set_halign(Gtk.Align.CENTER)
+        w.add_css_class(css)
+        return w
+
+    @staticmethod
+    def button(child, css, on_click):
+        b = Gtk.Button(child=child, focusable=False)
+        b.add_css_class(css)
+        b.connect("clicked", on_click)
+        return b
+
+    def on_key(self, _controller, key, *_):
+        if key == Gdk.KEY_Escape:
+            self.close()
+        elif key in (Gdk.KEY_Left, Gdk.KEY_Right):
+            self.turn(-1 if key == Gdk.KEY_Left else 1)
+        elif key == Gdk.KEY_Home:
+            self.show_month(self.today)
+        else:
+            return False
+        return True
+
+    def turn(self, step):
+        """Move a month back or forward."""
+        months = self.shown.year * 12 + self.shown.month - 1 + step
+        self.show_month(datetime.date(months // 12, months % 12 + 1, 1))
+        return True
+
+    def show_month(self, day):
+        self.shown = day.replace(day=1)
+        self.month.set_text(self.shown.strftime("%B %Y"))
+        dates = list(self.weeks.itermonthdates(self.shown.year, self.shown.month))
+        dates += [dates[-1] + datetime.timedelta(days=n) for n in range(1, 43 - len(dates))]
+        for cell, date in zip(self.days, dates):
+            cell.set_text(str(date.day))
+            for css, on in (("dim", date.month != self.shown.month), ("today", date == self.today)):
+                (cell.add_css_class if on else cell.remove_css_class)(css)
+
+
+def activate(app):
+    if app.get_active_window():  # second launch: the clock was clicked again
+        app.get_active_window().close()
+        return
+    style = Gtk.CssProvider()
+    style.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    Panel(app).present()
+
+
+locale.setlocale(locale.LC_TIME, "")
+app = Gtk.Application(application_id="local.calendar-menu")
+app.connect("activate", activate)
+app.run(None)

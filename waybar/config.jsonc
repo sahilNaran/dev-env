@@ -129,7 +129,8 @@
     },
     "clock": {
         "format": "{:%a %d %b  %H:%M}",
-        "tooltip-format": "<tt>{calendar}</tt>"
+        "tooltip": false,
+        "on-click": "~/.config/hypr/scripts/calendar-menu"
     },
     "cpu": {
         "interval": 3,
