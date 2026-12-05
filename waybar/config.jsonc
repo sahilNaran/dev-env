@@ -1,144 +1,155 @@
 {
-  "layer": "top",
-  "position": "top",
-  "height": 32,
-  "spacing": 0,
-  "modules-left": [
-    "custom/menu",
-    "hyprland/window"
-  ],
-  "modules-right": [
-    "hyprland/workspaces",
-    "cpu",
-    "custom/gpu",
-    "tray",
-    "custom/search",
-    "bluetooth",
-    "network",
-    "wireplumber",
-    "custom/notification",
-    "clock"
-  ],
-  "custom/menu": {
-    "format": "",
-    "tooltip": false,
-    "on-click": "~/.config/hypr/scripts/power-menu"
-  },
-  "custom/search": {
-    "format": "󰍉",
-    "tooltip": false,
-    "on-click": "rofi -show drun"
-  },
-  "hyprland/workspaces": {
-    "all-outputs": true,
-    "sort-by": "number",
-    "format": "{icon}",
-    "format-icons": {
-      "1": "1",
-      "2": "2",
-      "3": "3",
-      "4": "4",
-      "5": "5",
-      "6": "6",
-      "7": "7",
-      "8": "8",
-      "9": "9",
-      "10": "0"
-    },
-    "persistent-workspaces": {
-      "*": [
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10
-      ]
-    }
-  },
-  "hyprland/window": {
-    "format": "{title}",
-    "max-length": 60,
-    "separate-outputs": true
-  },
-  "tray": {
-    "icon-size": 16,
-    "spacing": 12
-  },
-  "bluetooth": {
-    "format": "󰂯",
-    "format-off": "󰂲",
-    "format-disabled": "󰂲",
-    "format-connected": "󰂱",
-    "tooltip-format": "Bluetooth on",
-    "tooltip-format-off": "Bluetooth off",
-    "tooltip-format-disabled": "Bluetooth off",
-    "tooltip-format-connected": "{device_enumerate}",
-    "tooltip-format-enumerate-connected": "{device_alias}",
-    "on-click": "~/.config/hypr/scripts/bluetooth-menu",
-    "on-click-right": "sh -c \"bluetoothctl show | grep -q 'Powered: yes' && bluetoothctl power off || bluetoothctl power on\""
-  },
-  "network": {
-    "format-wifi": "󰖩",
-    "format-ethernet": "󰈀",
-    "format-disconnected": "󰖪",
-    "format-disabled": "󰖪",
-    "tooltip-format-wifi": "{essid} · {signalStrength}%",
-    "tooltip-format-ethernet": "{ifname} · {ipaddr}",
-    "tooltip-format-disconnected": "Not connected",
-    "tooltip-format-disabled": "Wi-Fi off",
-    "on-click": "~/.config/hypr/scripts/wifi-menu"
-  },
-  "wireplumber": {
-    "format": "{icon}",
-    "format-muted": "󰖁",
-    "format-icons": [
-      "󰕿",
-      "󰖀",
-      "󰕾"
+    "layer": "top",
+    "position": "top",
+    "height": 32,
+    "spacing": 0,
+    "modules-left": [
+        "custom/menu",
+        "hyprland/window"
     ],
-    "tooltip-format": "{node_name} · {volume}%",
-    "on-click": "~/.config/hypr/scripts/sound-menu",
-    "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
-    "scroll-step": 5,
-    "max-volume": 100
-  },
-  "custom/notification": {
-    "tooltip": false,
-    "format": "{icon}",
-    "return-type": "json",
-    "escape": true,
-    "format-icons": {
-      "none": "󰂜",
-      "notification": "󰂚",
-      "inhibited-none": "󰂜",
-      "inhibited-notification": "󰂚",
-      "dnd-none": "󰂛",
-      "dnd-notification": "󰂛",
-      "dnd-inhibited-none": "󰂛",
-      "dnd-inhibited-notification": "󰂛"
+    "modules-right": [
+        "hyprland/workspaces",
+        "cpu",
+        "custom/gpu",
+        "tray",
+        "custom/search",
+        "bluetooth",
+        "network",
+        "wireplumber",
+        "custom/updates",
+        "custom/notification",
+        "clock"
+    ],
+    "custom/menu": {
+        "format": "",
+        "tooltip": false,
+        "on-click": "~/.config/hypr/scripts/power-menu"
     },
-    "exec": "swaync-client -swb",
-    "on-click": "swaync-client -t -sw",
-    "on-click-right": "swaync-client -d -sw"
-  },
-  "clock": {
-    "format": "{:%a %d %b  %H:%M}",
-    "tooltip-format": "<tt>{calendar}</tt>"
-  },
-  "cpu": {
-    "interval": 3,
-    "format": "CPU {usage}%",
-    "tooltip": true
-  },
-  "custom/gpu": {
-    "interval": 3,
-    "return-type": "json",
-    "format": "GPU {}",
-    "exec": "~/.config/hypr/scripts/gpu-status"
-  }
+    "custom/search": {
+        "format": "󰍉",
+        "tooltip": false,
+        "on-click": "rofi -show drun"
+    },
+    "hyprland/workspaces": {
+        "all-outputs": true,
+        "sort-by": "number",
+        "format": "{icon}",
+        "format-icons": {
+            "1": "1",
+            "2": "2",
+            "3": "3",
+            "4": "4",
+            "5": "5",
+            "6": "6",
+            "7": "7",
+            "8": "8",
+            "9": "9",
+            "10": "0"
+        },
+        "persistent-workspaces": {
+            "*": [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10
+            ]
+        }
+    },
+    "hyprland/window": {
+        "format": "{title}",
+        "max-length": 60,
+        "separate-outputs": true
+    },
+    "tray": {
+        "icon-size": 16,
+        "spacing": 12
+    },
+    "bluetooth": {
+        "format": "󰂯",
+        "format-off": "󰂲",
+        "format-disabled": "󰂲",
+        "format-connected": "󰂱",
+        "tooltip-format": "Bluetooth on",
+        "tooltip-format-off": "Bluetooth off",
+        "tooltip-format-disabled": "Bluetooth off",
+        "tooltip-format-connected": "{device_enumerate}",
+        "tooltip-format-enumerate-connected": "{device_alias}",
+        "on-click": "~/.config/hypr/scripts/bluetooth-menu",
+        "on-click-right": "sh -c \"bluetoothctl show | grep -q 'Powered: yes' && bluetoothctl power off || bluetoothctl power on\""
+    },
+    "network": {
+        "format-wifi": "󰖩",
+        "format-ethernet": "󰈀",
+        "format-disconnected": "󰖪",
+        "format-disabled": "󰖪",
+        "tooltip-format-wifi": "{essid} · {signalStrength}%",
+        "tooltip-format-ethernet": "{ifname} · {ipaddr}",
+        "tooltip-format-disconnected": "Not connected",
+        "tooltip-format-disabled": "Wi-Fi off",
+        "on-click": "~/.config/hypr/scripts/wifi-menu"
+    },
+    "wireplumber": {
+        "format": "{icon}",
+        "format-muted": "󰖁",
+        "format-icons": [
+            "󰕿",
+            "󰖀",
+            "󰕾"
+        ],
+        "tooltip-format": "{node_name} · {volume}%",
+        "on-click": "~/.config/hypr/scripts/sound-menu",
+        "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        "scroll-step": 5,
+        "max-volume": 100
+    },
+    "custom/notification": {
+        "tooltip": false,
+        "format": "{icon}",
+        "return-type": "json",
+        "escape": true,
+        "format-icons": {
+            "none": "󰂜",
+            "notification": "󰂚",
+            "inhibited-none": "󰂜",
+            "inhibited-notification": "󰂚",
+            "dnd-none": "󰂛",
+            "dnd-notification": "󰂛",
+            "dnd-inhibited-none": "󰂛",
+            "dnd-inhibited-notification": "󰂛"
+        },
+        "exec": "swaync-client -swb",
+        "on-click": "swaync-client -t -sw",
+        "on-click-right": "swaync-client -d -sw"
+    },
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "tooltip-format": "<tt>{calendar}</tt>"
+    },
+    "cpu": {
+        "interval": 3,
+        "format": "CPU {usage}%",
+        "tooltip": true
+    },
+    "custom/gpu": {
+        "interval": 3,
+        "return-type": "json",
+        "format": "GPU {}",
+        "exec": "~/.config/hypr/scripts/gpu-status"
+    },
+    "custom/updates": {
+        "interval": 1800,
+        "signal": 8,
+        "return-type": "json",
+        "format": "󰚰 {}",
+        "exec": "~/.config/hypr/scripts/updates-status",
+        "exec-on-event": false,
+        "on-click": "~/.config/hypr/scripts/update-system",
+        "on-click-right": "pkill -RTMIN+8 waybar"
+    }
 }

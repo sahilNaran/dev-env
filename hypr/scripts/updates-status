@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Update indicator for waybar. Routine updates stay out of sight. The item appears only when
+one of these holds:
+
+  - a pending update fixes a known security issue (from arch-audit, when it is installed)
+  - a new release of a core part is waiting: see WATCH
+  - the last full upgrade was STALE_DAYS or more ago and updates are waiting
+
+It prints nothing otherwise, and waybar hides a module that prints nothing.
+Each monitor's bar runs this at the same moment. One run does the check; the other waits
+for it and reuses its answer."""
+import datetime
+import fcntl
+import json
+import os
+import re
+import subprocess
+import time
+
+# Package -> how many leading numbers of its version name a release.
+# linux 7.3.6 -> 7.4.1 is a new release; 7.3.6 -> 7.3.7 is routine.
+WATCH = {"linux": 2, "nvidia-open": 1, "mesa": 2, "hyprland": 2}
+STALE_DAYS = 14
+PACMAN_LOG = "/var/log/pacman.log"
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+
+
+def run(*cmd):
+    """Exit code and output lines of a command; (None, []) if it can't run or hangs."""
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return done.returncode, done.stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return None, []
+
+
+def pending():
+    """Waiting updates from the official repos and the AUR as {name: (installed, new)}.
+    None when the check itself failed, for example with no network."""
+    code, repo = run("checkupdates")
+    if code not in (0, 2):  # 2 means nothing to update
+        return None
+    found = {}
+    for line in repo + run("yay", "-Qua")[1]:
+        if m := re.match(r"(\S+) (\S+) -> (\S+)", line):
+            found[m[1]] = (m[2], m[3])
+    return found
+
+
+def last_upgrade():
+    """When the last full system upgrade started, or None if the log doesn't say."""
+    try:
+        with open(PACMAN_LOG, errors="replace") as log:
+            stamps = [line[1:25] for line in log if "starting full system upgrade" in line]
+        return datetime.datetime.strptime(stamps[-1], "%Y-%m-%dT%H:%M:%S%z")
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def release(version, parts):
+    """The leading numbers of a version without its epoch: ("1:26.3.1-3", 2) -> ["26", "3"]."""
+    return re.findall(r"\d+", version.split(":")[-1])[:parts]
+
+
+def reasons(updates, fixed, upgraded, now):
+    """Why these updates deserve attention, one sentence each. Empty means they can wait."""
+    why = []
+    if secure := sorted(set(fixed) & set(updates)):
+        why.append("Security fix for " + ", ".join(secure))
+    for name, parts in WATCH.items():
+        if name in updates and release(updates[name][0], parts) != release(updates[name][1], parts):
+            why.append("New %s release: %s → %s" % (name, *updates[name]))
+    if updates and upgraded and (now - upgraded).days >= STALE_DAYS:
+        why.append("Last full update was %d days ago" % (now - upgraded).days)
+    return why
+
+
+def count(n):
+    return "1 update" if n == 1 else "%d updates" % n
+
+
+def notify(why, total):
+    """Say once that updates are worth installing, with a button that installs them."""
+    script = ('[ "$(notify-send -a Updates -i system-software-update -t 15000'
+              ' -A update="Update now" "$0" "$1")" = update ] && exec ~/.config/hypr/scripts/update-system')
+    subprocess.Popen(["sh", "-c", script, why[0], count(total) + " ready, click to install everything"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def answer():
+    """The JSON line for waybar, or an empty string to hide the item."""
+    cache, flag = os.path.join(RUN, "updates-status.json"), os.path.join(RUN, "updates-important")
+    previous = open(cache).read() if os.path.exists(cache) else ""
+    if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 20:
+        return previous
+
+    updates = pending()
+    if updates is None:
+        return previous
+
+    why = reasons(updates, run("arch-audit", "--upgradable", "--format", "%n")[1], last_upgrade(),
+                  datetime.datetime.now(datetime.timezone.utc))
+    out = ""
+    if why:
+        listing = ["%s %s → %s" % (name, *updates[name]) for name in sorted(updates)]
+        if len(listing) > 25:
+            listing = listing[:25] + ["and %d more" % (len(listing) - 25)]
+        tooltip = "%s\n\n%s waiting, click to install\n\n%s" % ("\n".join(why), count(len(updates)), "\n".join(listing))
+        out = json.dumps({"text": str(len(updates)), "class": "pending", "tooltip": tooltip}) + "\n"
+        if not os.path.exists(flag):
+            open(flag, "w").close()
+            notify(why, len(updates))
+    elif os.path.exists(flag):
+        os.remove(flag)
+    with open(cache, "w") as f:
+        f.write(out)
+    return out
+
+
+if __name__ == "__main__":
+    with open(os.path.join(RUN, "updates-status.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        print(answer(), end="")

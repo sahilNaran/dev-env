@@ -50,3 +50,12 @@ hl.animation({ leaf = "workspacesOut",    enabled = true, speed = 4.2, bezier = 
 hl.animation({ leaf = "specialWorkspace", enabled = true, speed = 3.5, bezier = "macOut",   style = "slidevert" })
 hl.animation({ leaf = "layersIn",         enabled = true, speed = 2.2, bezier = "macOut",   style = "fade" })
 hl.animation({ leaf = "layersOut",        enabled = true, speed = 1.8, bezier = "macIn",    style = "fade" })
+
+-- The updater opened from the bar: a small terminal in the middle of the screen
+hl.window_rule({
+    name   = "system-update",
+    match  = { class = "^system-update$" },
+    float  = true,
+    center = true,
+    size   = { 900, 560 },
+})

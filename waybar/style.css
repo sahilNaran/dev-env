@@ -28,3 +28,4 @@ tooltip { background: rgba(30, 30, 36, 0.96); border: 1px solid rgba(255, 255, 2
 tooltip label { color: #f2f2f7; }
 #cpu, #custom-gpu { padding: 0 8px; font-size: 12px; font-weight: 500; color: rgba(255, 255, 255, 0.75); font-feature-settings: "tnum"; }
 #custom-gpu.hot { color: #ff6b61; }
+#custom-updates { padding: 0 9px; font-size: 13px; font-weight: 600; color: #64d2ff; }
