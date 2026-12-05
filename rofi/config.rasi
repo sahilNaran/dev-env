@@ -15,7 +15,15 @@ window {
 mainbox { padding: 10px; spacing: 6px; children: [ inputbar, listview ]; }
 inputbar { padding: 10px 12px; spacing: 12px; children: [ prompt, entry ]; }
 prompt { font: "JetBrainsMono Nerd Font 17"; text-color: #ffffff99; vertical-align: 0.5; }
-entry { font: "Inter 18"; placeholder: "Search"; placeholder-color: #ffffff59; vertical-align: 0.5; }
+/* Set text-color here: rofi's default theme gives the entry a dark teal that beats the `*` rule.
+   Keep one quoted string per line: rofi reads two on a line as a single string. */
+entry {
+  font: "Inter 18";
+  text-color: #f2f2f7;
+  placeholder: "Search";
+  placeholder-color: #ffffff59;
+  vertical-align: 0.5;
+}
 listview { lines: 7; fixed-height: false; spacing: 2px; scrollbar: false; }
 element { padding: 8px 10px; spacing: 12px; border-radius: 8px; }
 element normal.normal, element alternate.normal, element normal.active, element alternate.active,
