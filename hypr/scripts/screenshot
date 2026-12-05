@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Screenshots, macOS-style: saved to ~/Pictures/Screenshots and copied to the clipboard.
+# Screenshots, macOS-style: copied to the clipboard, and saved to ~/Pictures/Screenshots
+# unless pasted with Super+V within 20 seconds.
 # usage: screenshot full|region|window
 dir="$HOME/Pictures/Screenshots"
-mkdir -p "$dir"
-file="$dir/Screenshot $(date '+%Y-%m-%d at %H.%M.%S').png"
+run="${XDG_RUNTIME_DIR:-/tmp}"
+name="Screenshot $(date '+%Y-%m-%d at %H.%M.%S').png"
+file="$run/$name"
 
 case "$1" in
   full)
@@ -22,4 +24,13 @@ esac
 
 [ -s "$file" ] || exit 1
 wl-copy --type image/png < "$file"
-notify-send -a Screenshot -i "$file" "Screenshot" "Copied to the clipboard and saved to Pictures"
+notify-send -a Screenshot -i "$file" "Screenshot" "Copied to the clipboard"
+
+# The Super+V binding touches last-paste. A paste after this shot means it has
+# served its purpose; otherwise keep it.
+sleep 20
+if [ "$run/last-paste" -nt "$file" ]; then
+    rm -f "$file"
+else
+    mkdir -p "$dir" && mv "$file" "$dir/$name"
+fi

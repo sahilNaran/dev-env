@@ -70,10 +70,34 @@ local function send_keys(key, in_terminal)
     hl.dispatch(hl.dsp.send_shortcut({ mods = mods, key = key }))
 end
 hl.bind("SUPER + C", function() send_keys("C", "CTRL SHIFT") end)
-hl.bind("SUPER + V", function() send_keys("V", "CTRL SHIFT") end)
+-- In a terminal the paste goes through a script, which sends Ctrl+V for a copied
+-- picture. It runs outside the compositor: wl-paste needs the compositor to answer.
+hl.bind("SUPER + V", function()
+    local w = hl.get_active_window()
+    if w and w.class == "kitty" then
+        hl.exec_cmd("~/.config/hypr/scripts/paste-terminal")
+    else
+        hl.exec_cmd("touch $XDG_RUNTIME_DIR/last-paste") -- the screenshot script watches this
+        send_keys("V")
+    end
+end)
 hl.bind("SUPER + A", function() send_keys("A") end)
 hl.bind("SUPER + Z", function() send_keys("Z") end)
 hl.bind("SUPER + S", function() send_keys("S") end)
+hl.bind("SUPER + T", function() send_keys("T") end) -- new tab
+hl.bind("SUPER + L", function() send_keys("L") end) -- address bar
+hl.bind("SUPER + R", function() send_keys("R") end) -- reload
+hl.bind("SUPER + W", function() send_keys("W") end) -- close tab
+hl.bind("SUPER + F", function() send_keys("F") end) -- find
+hl.bind("SUPER + N", function() send_keys("N") end) -- new window
+local function send_shift_keys(key)
+    local w = hl.get_active_window()
+    if w and w.class ~= "kitty" then
+        hl.dispatch(hl.dsp.send_shortcut({ mods = "CTRL SHIFT", key = key }))
+    end
+end
+hl.bind("SUPER + SHIFT + T", function() send_shift_keys("T") end) -- reopen the closed tab
+hl.bind("SUPER + SHIFT + R", function() send_shift_keys("R") end) -- hard reload, skipping the cache
 
 -- Clipboard history: Super+Shift+V picks from everything copied this session
 local function watch_clipboard()
@@ -86,14 +110,17 @@ hl.on("config.reloaded", watch_clipboard)
 hl.bind("SUPER + SHIFT + V", hl.dsp.exec_cmd("~/.config/hypr/scripts/clipboard-menu"))
 
 -- File manager (Finder on the Mac)
-hl.bind("ALT + E", hl.dsp.exec_cmd("dolphin --new-window"))
-hl.bind("ALT + SHIFT + E", function()
+local function close_file_manager()
     for _, w in ipairs(hl.get_windows()) do
         if w.class == "org.kde.dolphin" then
             hl.dispatch(hl.dsp.window.close({ window = "address:" .. w.address }))
         end
     end
-end)
+end
+for _, mod in ipairs({ "SUPER", "ALT" }) do
+    hl.bind(mod .. " + E",         hl.dsp.exec_cmd("env QT_QPA_PLATFORMTHEME=qt6ct dolphin --new-window"))
+    hl.bind(mod .. " + SHIFT + E", close_file_manager)
+end
 
 -- Resize mode: Alt+R, then h/j/k/l, then Enter or Esc
 hl.bind("ALT + R", hl.dsp.submap("resize"))
@@ -112,6 +139,7 @@ hl.window_rule({ name = "browser-ws",  match = { class = "^(firefox|zen)$" },   
 hl.window_rule({ name = "slack-ws",    match = { class = "^[Ss]lack$" },              workspace = "4" })
 hl.window_rule({ name = "files-float", match = { class = "^org\\.kde\\.dolphin$" },   float = true })
 hl.window_rule({ name = "pip-float",   match = { title = "^Picture-in-Picture$" },    float = true })
+hl.window_rule({ name = "images-float", match = { class = "^org\\.gnome\\.Loupe$" },  float = true, center = true })
 
 -- Screenshots, like Cmd+Shift+3/4/5: whole screen, drag an area, the focused window.
 -- Saved to ~/Pictures/Screenshots and copied to the clipboard. Print does the area one too.

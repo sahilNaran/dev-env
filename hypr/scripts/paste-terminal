@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Paste into a terminal. A copied picture has no text for the terminal to paste, and
+# terminal apps that take pictures (Claude Code) read the clipboard on a plain Ctrl+V.
+touch "${XDG_RUNTIME_DIR:-/tmp}/last-paste"
+types=$(wl-paste --list-types 2>/dev/null)
+if [[ $types == *image/* && $types != *text/* ]]; then mods="CTRL"; else mods="CTRL SHIFT"; fi
+hyprctl dispatch "hl.dsp.send_shortcut({ mods = '$mods', key = '${1:-V}' })"
